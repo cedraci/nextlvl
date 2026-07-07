@@ -1,0 +1,2 @@
+account_id,account_name,instrument_id,instrument_name,quantity,price,market_value,as_of_date
+ACC001,Jane Doe,US0378331005,Apple Inc,100,190.50,19050.00,2026-07-06
