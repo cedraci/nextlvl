@@ -37,10 +37,19 @@ class HoldingRow:
 
 
 def parse_holdings_file(path: Path) -> list[HoldingRow]:
+    # Force text columns to be read as strings to preserve leading zeros and prevent silent data corruption
+    string_columns = {
+        "account_id": str,
+        "account_name": str,
+        "currency": str,
+        "instrument_id": str,
+        "instrument_name": str,
+    }
+
     if path.suffix.lower() == ".csv":
-        df = pd.read_csv(path)
+        df = pd.read_csv(path, dtype=string_columns)
     elif path.suffix.lower() in (".xlsx", ".xls"):
-        df = pd.read_excel(path)
+        df = pd.read_excel(path, dtype=string_columns)
     else:
         raise ParserValidationError(f"Unsupported file extension: {path.suffix}")
 

@@ -44,3 +44,9 @@ def test_parse_unsupported_extension_raises(tmp_path):
     bad_file.write_text("account_id\n1")
     with pytest.raises(ParserValidationError, match="Unsupported file extension"):
         parse_holdings_file(bad_file)
+
+
+def test_parse_preserves_leading_zeros_in_account_id():
+    rows = parse_holdings_file(FIXTURES / "leading_zero_account_id.csv")
+    assert len(rows) == 1
+    assert rows[0].account_id == "00123"
