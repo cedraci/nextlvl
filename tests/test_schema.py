@@ -5,25 +5,9 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.exc import IntegrityError
+from testcontainers.postgres import PostgresContainer
 
 from nextlvl.db.models import Account, Client, HoldingsSnapshot
-
-
-# NOTE: this test must run before any test that uses the `engine` fixture.
-# `postgres_container` is session-scoped and shared across the whole test
-# module, and Alembic's `op.create_table` issues raw CREATE TABLE statements
-# (no checkfirst). `Base.metadata.create_all()` (used by the `engine` fixture)
-# defaults to checkfirst=True, so it is safe to run *after* this migration has
-# already created the tables, but not the other way around.
-def test_alembic_migration_creates_expected_tables(postgres_container):
-    url = postgres_container.get_connection_url()
-    cfg = Config("alembic.ini")
-    cfg.set_main_option("sqlalchemy.url", url)
-    command.upgrade(cfg, "head")
-
-    eng = create_engine(url)
-    inspector = inspect(eng)
-    assert {"clients", "accounts", "holdings_snapshot", "ingestion_runs"} <= set(inspector.get_table_names())
 
 
 def test_tables_created(engine):
@@ -71,3 +55,21 @@ def test_holdings_snapshot_unique_constraint(db_session):
     with pytest.raises(IntegrityError):
         db_session.commit()
     db_session.rollback()
+
+
+def test_alembic_migration_creates_expected_tables():
+    # Uses its own dedicated, function-scoped container instead of the shared
+    # `postgres_container`/`engine` fixtures. Alembic's `op.create_table`
+    # issues raw CREATE TABLE statements (no checkfirst), which would collide
+    # with `Base.metadata.create_all()` (used by the `engine` fixture) if both
+    # ran against the same database. Spinning up a fresh container here makes
+    # this test order-independent.
+    with PostgresContainer("postgres:16-alpine", driver="psycopg") as postgres_container:
+        url = postgres_container.get_connection_url()
+        cfg = Config("alembic.ini")
+        cfg.set_main_option("sqlalchemy.url", url)
+        command.upgrade(cfg, "head")
+
+        eng = create_engine(url)
+        inspector = inspect(eng)
+        assert {"clients", "accounts", "holdings_snapshot", "ingestion_runs"} <= set(inspector.get_table_names())
