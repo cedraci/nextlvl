@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 import httpx
 import msal
@@ -74,7 +74,11 @@ class GraphClient:
     def list_new_attachments(self, since: datetime) -> list[EmailAttachment]:
         token = self._get_token()
         headers = {"Authorization": f"Bearer {token}"}
-        since_iso = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+        # `since` may arrive in any tzinfo (e.g. a psycopg-returned timestamptz
+        # in the connection session's timezone, which isn't guaranteed to be
+        # UTC). Convert explicitly before hardcoding the "Z" (UTC) suffix, or
+        # the Graph API filter window shifts and can silently skip messages.
+        since_iso = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         response = self._request(
             "GET",

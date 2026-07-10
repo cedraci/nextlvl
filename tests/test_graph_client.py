@@ -1,6 +1,6 @@
 import base64
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -73,6 +73,26 @@ def test_list_new_attachments_returns_file_attachments(mock_token):
     attachments = client.list_new_attachments(since=datetime(2026, 7, 6, tzinfo=timezone.utc))
 
     assert attachments == [EmailAttachment(message_id="msg1", file_name="holdings.csv", content=b"csv,data")]
+
+
+def test_list_new_attachments_converts_since_to_utc_before_filtering(mock_token):
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/messages"):
+            captured["filter"] = request.url.params["$filter"]
+            return httpx.Response(200, json={"value": []})
+        return httpx.Response(404)
+
+    client = _client_with_transport(httpx.MockTransport(handler))
+    # 10:00 in UTC+2 is 08:00 UTC. If `since` were rendered without first
+    # converting to UTC, the filter would wrongly claim 10:00Z, shifting the
+    # query window forward and risking skipped messages.
+    non_utc_since = datetime(2026, 7, 6, 10, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+    client.list_new_attachments(since=non_utc_since)
+
+    assert "2026-07-06T08:00:00Z" in captured["filter"]
+    assert "2026-07-06T10:00:00Z" not in captured["filter"]
 
 
 def test_list_new_attachments_ignores_non_file_attachments(mock_token):
