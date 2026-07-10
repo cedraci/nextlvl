@@ -91,3 +91,14 @@ def test_alembic_migration_creates_expected_tables():
         eng = create_engine(url)
         inspector = inspect(eng)
         assert {"documents", "document_chunks", "sync_state"} <= set(inspector.get_table_names())
+
+        # Regression guard: Base.metadata.create_all() (used by every other test
+        # in this suite, via the `engine` fixture) does NOT create these indexes,
+        # since the ORM model classes declare no Index() objects -- only this
+        # raw Alembic migration SQL does. The HNSW index on `embedding` and the
+        # GIN index on `content_tsv` are the entire technical justification for
+        # this project's single hybrid SQL query retrieval design, so their
+        # existence must be asserted explicitly here.
+        chunk_index_names = {idx["name"] for idx in inspector.get_indexes("document_chunks")}
+        assert "ix_document_chunks_embedding" in chunk_index_names
+        assert "ix_document_chunks_content_tsv" in chunk_index_names
