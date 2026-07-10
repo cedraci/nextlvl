@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -70,3 +70,29 @@ def test_main_defaults_to_no_dry_run(monkeypatch, fake_settings):
     cli.main()
 
     assert captured["dry_run"] is False
+
+
+def test_main_defaults_since_to_two_days_ago_when_no_prior_run(monkeypatch, fake_settings):
+    captured = {}
+
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: fake_settings))
+    monkeypatch.setattr(cli, "make_session_factory", lambda url: (lambda: FakeSessionContext()))
+    monkeypatch.setattr(cli, "GraphClient", lambda **kwargs: object())
+    monkeypatch.setattr(cli, "get_last_successful_run_time", lambda session: None)
+
+    def fake_run_pipeline(session, graph_client, *, since, ops_alert_email, dry_run):
+        captured["since"] = since
+        return []
+
+    monkeypatch.setattr(cli, "run_pipeline", fake_run_pipeline)
+    monkeypatch.setattr("sys.argv", ["nextlvl-ingest"])
+
+    cli.main()
+
+    # Assert that 'since' is timezone-aware
+    assert captured["since"].tzinfo == timezone.utc
+
+    # Assert that 'since' is approximately 2 days ago (allow 5 seconds tolerance)
+    expected_since = datetime.now(timezone.utc) - timedelta(days=2)
+    time_diff = abs((captured["since"] - expected_since).total_seconds())
+    assert time_diff < 5, f"since={captured['since']}, expected ~{expected_since}, diff={time_diff}s"
