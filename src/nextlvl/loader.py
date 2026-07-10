@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -97,13 +97,25 @@ def _do_load(
             )
         )
 
-    session.add(
-        IngestionRun(
+    session.execute(
+        pg_insert(IngestionRun)
+        .values(
             source_message_id=source_message_id,
             file_name=file_name,
             file_hash=file_hash,
             status="success",
             rows_loaded=len(rows),
+        )
+        .on_conflict_do_update(
+            index_elements=[IngestionRun.file_hash],
+            set_={
+                "status": "success",
+                "rows_loaded": len(rows),
+                "error_message": None,
+                "source_message_id": source_message_id,
+                "file_name": file_name,
+                "run_at": func.now(),
+            },
         )
     )
     session.commit()
@@ -143,13 +155,25 @@ def record_failed_run(
     error_message: str,
 ) -> None:
     session.rollback()
-    session.add(
-        IngestionRun(
+    session.execute(
+        pg_insert(IngestionRun)
+        .values(
             source_message_id=source_message_id,
             file_name=file_name,
             file_hash=file_hash,
             status="failed",
             error_message=error_message,
+        )
+        .on_conflict_do_update(
+            index_elements=[IngestionRun.file_hash],
+            set_={
+                "status": "failed",
+                "rows_loaded": None,
+                "error_message": error_message,
+                "source_message_id": source_message_id,
+                "file_name": file_name,
+                "run_at": func.now(),
+            },
         )
     )
     session.commit()

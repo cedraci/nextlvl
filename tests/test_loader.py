@@ -120,3 +120,33 @@ def test_load_holdings_raises_after_max_attempts(db_session):
         load_holdings(
             flaky, rows, file_name="f.csv", file_hash="hash1", source_message_id="msg1", max_attempts=3
         )
+
+
+def test_record_failed_run_retry_with_same_hash_upserts_instead_of_crashing(db_session):
+    # Simulate: file fails validation once, then is reprocessed and fails again
+    # with the same file_hash. A plain INSERT would violate the unique constraint
+    # on IngestionRun.file_hash and raise IntegrityError; the upsert should not.
+    record_failed_run(
+        db_session,
+        file_name="bad.csv",
+        file_hash="dup-hash",
+        source_message_id="msg1",
+        error_message="Missing required columns: ['currency']",
+    )
+
+    record_failed_run(
+        db_session,
+        file_name="bad.csv",
+        file_hash="dup-hash",
+        source_message_id="msg2",
+        error_message="Missing required columns: ['price']",
+    )
+
+    runs = db_session.execute(
+        select(IngestionRun).where(IngestionRun.file_hash == "dup-hash")
+    ).scalars().all()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.status == "failed"
+    assert run.source_message_id == "msg2"
+    assert "price" in run.error_message
