@@ -1,0 +1,461 @@
+====================================================================
+NEXTLVL — CUSTODIAN HOLDINGS INGESTION TOOL
+A step-by-step guide for people with no technical background
+====================================================================
+
+Read this document from top to bottom the first time. After that, you
+will mostly need the "EVERYDAY USE" section (Part 4).
+
+If a word looks unfamiliar, check the GLOSSARY at the end of this
+document (Part 7) — every technical term used anywhere in this guide
+is explained there in plain language.
+
+
+--------------------------------------------------------------------
+PART 1 — WHAT THIS TOOL DOES (IN PLAIN LANGUAGE)
+--------------------------------------------------------------------
+
+Every day, the company's custodian (the bank that holds the actual
+securities on behalf of clients) sends a file by email. This file
+lists what each client account holds on that day: which stocks,
+bonds or funds, how many units, and what they are worth.
+
+Right now, someone would have to open that email, download the file,
+and manually type or copy the numbers somewhere. This tool automates
+that entire process. Once a day, it will:
+
+  1. Look into a specific email inbox for a new file from the
+     custodian.
+  2. Download that file.
+  3. Check the file is not broken or malformed (for example, that
+     it has all the columns it should have, and that numbers are
+     actually numbers).
+  4. If the file looks correct, save all the information into a
+     proper database — a structured, permanent, searchable filing
+     system — so it can be reused later (for example, by a future
+     tool that answers client questions automatically).
+  5. If the file looks wrong in any way, or if anything else goes
+     wrong, the tool will NOT save bad data. Instead, it sends a
+     warning email to a person responsible for keeping an eye on
+     this ("ops contact") so a human can look into it.
+  6. Every single day's data is kept forever — nothing is
+     overwritten. If you want to know what a client held three
+     months ago, the information is still there.
+  7. If the tool sees the exact same file twice (for example,
+     because the custodian accidentally sent it twice), it will
+     recognize this and will not save duplicate data.
+
+This is Phase 1 of a larger project. Later phases will add an
+assistant that can read client questions by email and answer them
+using this data. This tool, on its own, does NOT send or read
+client emails — it only processes the custodian's daily file.
+
+
+--------------------------------------------------------------------
+PART 2 — WHAT YOU NEED BEFORE YOU START (PREREQUISITES)
+--------------------------------------------------------------------
+
+This tool is a piece of software that runs on a computer or server —
+it does not have a visual window like a normal app (no buttons to
+click). It is operated by typing short commands into a black-and-
+white text window called a "terminal" or "command line". This guide
+tells you exactly what to type at every step.
+
+Before this tool can be used for the first time, the following
+things need to exist. Some of these require help from your IT
+department or a technical colleague — that is completely normal,
+and is called out below wherever it applies.
+
+  A. A computer or server where the tool will run.
+     (For daily, automatic use, this should be a server that is
+     always on — not someone's laptop that gets closed at night.
+     Ask IT about using an Azure virtual machine, since the company
+     already uses Microsoft 365 / Azure.)
+
+  B. Python installed on that computer.
+     Python is the programming language this tool is written in.
+     [NEEDS IT HELP the first time] Someone technical should install
+     "Python 3.11 or newer" from https://python.org or through the
+     company's standard software deployment process.
+
+  C. A PostgreSQL database.
+     This is the "filing cabinet" where all the data will be
+     permanently stored. [NEEDS IT HELP] Someone technical needs to
+     set up a PostgreSQL database (for example "Azure Database for
+     PostgreSQL") and give you a connection address for it.
+
+  D. Permission to read a specific email inbox through Microsoft
+     Graph API.
+     Microsoft Graph API is the official, secure way for a piece of
+     software (rather than a person) to read a Microsoft 365
+     mailbox. [NEEDS IT/M365 ADMIN HELP] Your Microsoft 365
+     administrator needs to:
+        - Create an "app registration" in Azure Active Directory
+          (this is essentially creating an identity card for this
+          software, separate from any human employee's account).
+        - Give that app registration permission to read email in
+          ONE specific mailbox only (the one the custodian sends
+          files to) — not any other mailbox in the company.
+        - Give you three values once this is done: a "Tenant ID", a
+          "Client ID", and a "Client Secret". Treat the Client
+          Secret exactly like a password — never share it by email
+          or chat, never write it down somewhere insecure.
+
+  E. Docker Desktop (only needed if you want to run the automated
+     tests, not needed for normal daily use). This is covered in
+     Part 6.
+
+If items B, C, and D above are not yet in place, show this document
+to your IT contact and ask them to complete those three items before
+continuing to Part 3.
+
+
+--------------------------------------------------------------------
+PART 3 — ONE-TIME SETUP (DO THIS ONCE)
+--------------------------------------------------------------------
+
+Once the prerequisites in Part 2 are ready, follow these steps
+exactly once, in order, to get the tool ready to use.
+
+STEP 3.1 — Open a terminal window
+----------------------------------
+On Windows: press the Windows key, type "PowerShell", and press
+Enter. A black or blue text window will open. This is where you will
+type all the commands in this guide.
+
+STEP 3.2 — Go to the project folder
+-------------------------------------
+Type the following and press Enter (adjust the path if the project
+was placed somewhere else):
+
+    cd D:\Programmes\nextlvl
+
+STEP 3.3 — Install the tool and everything it depends on
+-----------------------------------------------------------
+Type:
+
+    pip install -e ".[dev]"
+
+This downloads and installs all the pieces of software this tool
+needs to function (for example, the code that talks to Microsoft
+Graph API, and the code that talks to the database). This can take
+a minute or two. You will see a lot of text scroll by — that is
+normal.
+
+STEP 3.4 — Create your configuration file
+---------------------------------------------
+The tool needs to know things like: which database to use, which
+email inbox to check, and the secret credentials from Part 2, item D.
+These are kept in a small configuration file called ".env" (this
+file is never shared or uploaded anywhere — it stays only on this
+computer, and it is deliberately excluded from the project's shared
+files for security).
+
+A template already exists. Copy it by typing:
+
+    copy .env.example .env
+
+Now open the new ".env" file in a plain text editor (right-click it
+in File Explorer and choose "Open with" > "Notepad"). You will see
+lines like this:
+
+    DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/nextlvl
+    GRAPH_TENANT_ID=
+    GRAPH_CLIENT_ID=
+    GRAPH_CLIENT_SECRET=
+    CUSTODIAN_MAILBOX=custodian-feed@yourcompany.com
+    OPS_ALERT_EMAIL=ops@yourcompany.com
+
+Fill in each line as follows (ask your IT contact for the exact
+values if you don't have them from Part 2):
+
+    DATABASE_URL          The connection address for the PostgreSQL
+                           database from Part 2, item C. Your IT
+                           contact will give you the exact text to
+                           put here — it usually looks like:
+                           postgresql+psycopg://USERNAME:PASSWORD@
+                           SERVERADDRESS:5432/DATABASENAME
+
+    GRAPH_TENANT_ID        The "Tenant ID" from Part 2, item D.
+
+    GRAPH_CLIENT_ID        The "Client ID" from Part 2, item D.
+
+    GRAPH_CLIENT_SECRET    The "Client Secret" from Part 2, item D.
+                           Treat this like a password.
+
+    CUSTODIAN_MAILBOX      The email address of the inbox where the
+                           custodian sends the daily file. For
+                           example: custodian-feed@yourcompany.com
+
+    OPS_ALERT_EMAIL        The email address that should receive a
+                           warning whenever something goes wrong
+                           (for example, a malformed file). This can
+                           be your own address, a shared team
+                           address, or a distribution list.
+
+Save the file and close Notepad.
+
+STEP 3.5 — Create the database structure
+--------------------------------------------
+The database from Part 2, item C starts out completely empty — it
+has no concept yet of "clients", "accounts" or "holdings". This
+next command creates that structure for the first time. Type:
+
+    alembic upgrade head
+
+This only needs to be run ONCE, ever (unless a future update to the
+tool specifically tells you to run it again after an update).
+
+STEP 3.6 — Confirm everything is working
+--------------------------------------------
+Type:
+
+    nextlvl-ingest --dry-run
+
+This tells the tool: "connect to everything, check for a new file
+from the custodian, and tell me what you WOULD do — but don't
+actually save anything to the database yet." This is a completely
+safe, no-risk way to confirm your setup works before trusting it
+with real data. See Part 4.2 below for more on what "dry run" means
+and what the output looks like.
+
+If this command finishes without an error message in red, your
+one-time setup is complete. If you see an error, see Part 5
+(Troubleshooting) below.
+
+
+--------------------------------------------------------------------
+PART 4 — EVERYDAY USE
+--------------------------------------------------------------------
+
+Once the one-time setup in Part 3 is done, this is all you need for
+regular, ongoing use.
+
+4.1 — Running the tool manually, for real
+---------------------------------------------
+Open a terminal (Part 3.1), go to the project folder (Part 3.2), and
+type:
+
+    nextlvl-ingest
+
+This does the real thing: it checks the mailbox for any new files
+since the last time it successfully ran, downloads them, checks
+them, and — if they look correct — permanently saves the data into
+the database. You will see log messages appear on screen describing
+what it did, for example:
+
+    Processed 1 file(s): ['holdings_2026-07-10.csv']
+
+That means it found one file, and successfully saved its data.
+
+If it finds nothing new, you will see:
+
+    Processed 0 file(s): []
+
+That simply means there was no new file to process since last time
+— this is completely normal on days when nothing new has arrived
+yet, or if the tool already processed today's file earlier.
+
+4.2 — "Dry run" mode — checking without saving
+----------------------------------------------------
+Sometimes you want to check that a file will be read correctly
+WITHOUT it actually being saved to the database yet — for example,
+right after the custodian changes their file format, or when you
+are troubleshooting. For this, add "--dry-run" to the command:
+
+    nextlvl-ingest --dry-run
+
+This does everything the normal run does (finds the file, downloads
+it, checks it is well-formed) but stops short of actually writing
+anything to the database. It is completely safe to run as many
+times as you like — it can never cause duplicate or incorrect data,
+because it never writes anything.
+
+4.3 — Running automatically every day (no manual work)
+-----------------------------------------------------------
+For real, ongoing use, you do not want to have to remember to type
+`nextlvl-ingest` every morning. Instead, the computer or server can
+be told to run this command automatically, once a day, on its own.
+
+[NEEDS IT HELP] Setting this up requires a technical colleague, as
+it depends on exactly where the tool is installed (an Azure virtual
+machine or an Azure Function — see the project's README.md file for
+the exact technical instructions to hand to them). Once this is set
+up, you do not need to do anything manually day-to-day — the tool
+will run by itself every morning, and you will only hear from it if
+something needs your attention (see Part 4.4 below).
+
+4.4 — What happens when something goes wrong
+-------------------------------------------------
+If, on any given day, the custodian's file is missing a piece of
+information, contains a typo, or is otherwise broken in some way,
+the tool will:
+
+  - NOT save any of that day's bad data into the database (so you
+    never end up with wrong numbers in the system).
+  - Send a warning email to the address you set as OPS_ALERT_EMAIL
+    in Part 3.4. This email will name the specific file and explain,
+    in technical terms, what looked wrong with it.
+  - Also send that same kind of warning email if something else
+    unrelated to the file goes wrong (for example, the database was
+    temporarily unreachable, or the connection to the mailbox
+    failed after several automatic retries).
+
+When you receive such an email:
+
+  1. Read the file name and error message in the email.
+  2. Forward the email to whoever is responsible for talking to the
+     custodian, or to your technical colleague, so they can
+     determine whether the custodian needs to resend a corrected
+     file, or whether something on our side needs fixing.
+  3. No action is needed from you to "clear" or "acknowledge" the
+     error — once a corrected file is available, the tool will pick
+     it up and process it automatically on its next run.
+
+Note: for small, temporary hiccups (like a brief network blip), the
+tool automatically tries again on its own up to three times before
+giving up and sending a warning email — so a single short-lived
+issue usually resolves itself without you ever seeing an email
+about it.
+
+
+--------------------------------------------------------------------
+PART 5 — TROUBLESHOOTING (COMMON MESSAGES EXPLAINED)
+--------------------------------------------------------------------
+
+"Missing required environment variable: ..."
+    One of the lines in your .env file (Part 3.4) is empty or
+    missing. Open .env again and make sure every line has a value
+    filled in after the equals sign.
+
+"Failed to acquire Graph token: ..."
+    The tool could not log in to Microsoft using the GRAPH_TENANT_ID
+    / GRAPH_CLIENT_ID / GRAPH_CLIENT_SECRET values in your .env
+    file. Double-check these three values were copied correctly
+    from your IT/M365 administrator, with no extra spaces.
+
+"Missing required columns: [...]"
+    The custodian's file is missing one or more columns the tool
+    expects. This usually means the custodian changed their file
+    format. Forward the alert email to your technical colleague —
+    this may require a small update to the tool itself to match the
+    new format.
+
+An error mentioning "psycopg" or "connection" and the word
+"database"
+    The tool could not reach the PostgreSQL database. Check that
+    the DATABASE_URL value in .env is correct, and ask your IT
+    contact to confirm the database server is running and
+    reachable.
+
+If you see any other error message you don't understand, do not try
+to guess a fix — copy the full message and send it to your
+technical colleague. Precision matters more than speed when dealing
+with financial data.
+
+
+--------------------------------------------------------------------
+PART 6 — RUNNING THE AUTOMATED TESTS (OPTIONAL, TECHNICAL)
+--------------------------------------------------------------------
+
+This section is only relevant if a technical colleague is verifying
+the tool still works correctly, for example after making a change to
+it. It is not part of everyday use and can be skipped entirely by
+non-technical users.
+
+It requires "Docker Desktop" to be installed and running (this
+temporarily creates a throwaway practice database to test against,
+completely separate from the real one). With Docker Desktop running,
+type:
+
+    pytest
+
+This will run all 35 automated checks and report whether each one
+passed or failed.
+
+
+--------------------------------------------------------------------
+PART 7 — GLOSSARY (PLAIN-LANGUAGE DEFINITIONS)
+--------------------------------------------------------------------
+
+API
+    Short for "Application Programming Interface." A structured,
+    official way for one piece of software to ask another piece of
+    software for information — in this case, for our tool to ask
+    Microsoft for emails, rather than a human opening Outlook.
+
+App registration
+    An identity that Microsoft 365 issues to a piece of software
+    (rather than to a human employee), so it can be given specific,
+    limited permissions — such as "may read this one mailbox" —
+    without needing an actual human user account.
+
+Attachment
+    A file included with an email, such as the custodian's
+    spreadsheet.
+
+Client Secret
+    A password-like piece of text that proves this specific tool is
+    allowed to use the app registration mentioned above. Must be
+    kept private, exactly like a password.
+
+Command / Command line
+    An instruction you type as text (rather than clicking a button)
+    into a terminal window, which the computer then carries out.
+
+CSV
+    "Comma-Separated Values" — a simple, plain-text way of storing
+    a spreadsheet-like table of data, often used for exchanging data
+    between different companies' systems.
+
+Database
+    A structured, permanent, searchable digital filing system for
+    data — much more reliable and reusable than storing information
+    in individual spreadsheet files.
+
+Dry run
+    A safe "practice" mode where the tool does everything except
+    the final, permanent step of saving data — useful for testing.
+
+Environment variable / .env file
+    A small file holding configuration values (like passwords and
+    addresses) that the tool reads when it starts, kept separate
+    from the program's actual code for both convenience and
+    security.
+
+Idempotent / idempotency
+    A technical property meaning "doing the same thing twice causes
+    no extra effect the second time." In this tool, it means
+    accidentally processing the same file twice will not create
+    duplicate data.
+
+Migration (database migration)
+    A one-time, controlled instruction that creates or updates the
+    structure of the database (for example, creating the tables
+    that will hold client, account, and holdings information).
+
+PostgreSQL
+    The specific, well-established brand/type of database software
+    used to store this tool's data.
+
+Python
+    The programming language this tool is written in. Needs to be
+    installed on the computer before the tool can run.
+
+Server
+    A computer, usually always switched on and not used for normal
+    day-to-day work, dedicated to running background software like
+    this tool continuously.
+
+Tenant ID
+    An identifying number for the company's own Microsoft 365
+    account, used together with the app registration above.
+
+Terminal
+    The text-based window used to type commands into, instead of
+    clicking icons.
+
+
+--------------------------------------------------------------------
+End of document.
+--------------------------------------------------------------------
