@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from nextlvl.graph_client import GraphClient
 from nextlvl.loader import already_ingested, compute_file_hash, load_holdings, record_failed_run
-from nextlvl.parser import ParserValidationError, parse_holdings_file
+from nextlvl.parser import parse_holdings_file
 
 logger = logging.getLogger(__name__)
 
@@ -53,19 +53,39 @@ def run_pipeline(
             )
             processed.append(attachment.file_name)
 
-        except ParserValidationError as exc:
-            record_failed_run(
-                session,
-                file_name=attachment.file_name,
-                file_hash=None,
-                source_message_id=attachment.message_id,
-                error_message=str(exc),
-            )
-            graph_client.send_mail(
-                to=ops_alert_email,
-                subject=f"Ingestion failed: {attachment.file_name}",
-                body=f"Failed to ingest {attachment.file_name} from message {attachment.message_id}:\n{exc}",
-            )
+        except Exception as exc:
+            # Broad net by design: a validation failure (ParserValidationError),
+            # a DB error surfaced after load_holdings exhausts its retries, a
+            # transient GraphAuthError, or any other unexpected failure while
+            # processing this one attachment must not crash the whole batch run
+            # or skip the ops alert/failure record. Per the design spec, every
+            # failure gets an alert and a logged ingestion_runs row, and other
+            # attachments in this run must still be processed.
+            logger.exception("Failed to process attachment %s", attachment.file_name)
+
+            try:
+                record_failed_run(
+                    session,
+                    file_name=attachment.file_name,
+                    file_hash=None,
+                    source_message_id=attachment.message_id,
+                    error_message=str(exc),
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to record failed ingestion run for %s", attachment.file_name
+                )
+
+            try:
+                graph_client.send_mail(
+                    to=ops_alert_email,
+                    subject=f"Ingestion failed: {attachment.file_name}",
+                    body=f"Failed to ingest {attachment.file_name} from message {attachment.message_id}:\n{exc}",
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to send ops alert email for %s", attachment.file_name
+                )
         finally:
             tmp_path.unlink(missing_ok=True)
 

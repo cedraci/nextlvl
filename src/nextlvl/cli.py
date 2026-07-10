@@ -32,13 +32,37 @@ def main() -> None:
 
     with session_factory() as session:
         since = get_last_successful_run_time(session) or (datetime.now(timezone.utc) - timedelta(days=2))
-        processed = run_pipeline(
-            session,
-            graph_client,
-            since=since,
-            ops_alert_email=settings.ops_alert_email,
-            dry_run=args.dry_run,
-        )
+        try:
+            processed = run_pipeline(
+                session,
+                graph_client,
+                since=since,
+                ops_alert_email=settings.ops_alert_email,
+                dry_run=args.dry_run,
+            )
+        except Exception:
+            # Safety net for failures outside the per-attachment loop in
+            # run_pipeline (e.g. GraphAuthError during token acquisition, or a
+            # failure in list_new_attachments itself, before any per-file
+            # handling can run) plus any bug in that handling that lets an
+            # exception escape. This must never crash silently: log loudly,
+            # best-effort alert ops (graph_client may itself be broken, e.g.
+            # if auth is what failed, so this is deliberately best-effort),
+            # then re-raise so the process exits non-zero for the scheduler.
+            logger.exception("Ingestion pipeline run failed outside per-attachment handling")
+            try:
+                graph_client.send_mail(
+                    to=settings.ops_alert_email,
+                    subject="Ingestion pipeline crashed",
+                    body=(
+                        "The ingestion pipeline raised an unhandled exception outside "
+                        "per-file processing (e.g. during Graph auth or message listing). "
+                        "Check application logs for details."
+                    ),
+                )
+            except Exception:
+                logger.exception("Failed to send ops alert email after pipeline crash")
+            raise
         logger.info("Processed %d file(s): %s", len(processed), processed)
 
 
