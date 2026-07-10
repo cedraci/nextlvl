@@ -25,5 +25,8 @@ dev = [
   "testcontainers[postgres]>=4.7,<5.0",
 ]
 
+[project.scripts]
+nextlvl-ingest = "nextlvl.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
