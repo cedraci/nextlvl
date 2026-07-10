@@ -12,7 +12,7 @@ from nextlvl.db.models import Base
 def postgres_container():
     # driver="psycopg" (psycopg 3) matches the project's actual DB dependency
     # (psycopg[binary], see pyproject.toml); psycopg2 is not installed.
-    with PostgresContainer("postgres:16-alpine", driver="psycopg") as container:
+    with PostgresContainer("pgvector/pgvector:pg16", driver="psycopg") as container:
         yield container
 
 
@@ -20,6 +20,8 @@ def postgres_container():
 def engine(postgres_container):
     url = postgres_container.get_connection_url()
     eng = create_engine(url, future=True)
+    with eng.begin() as conn:
+        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(eng)
     return eng
 
