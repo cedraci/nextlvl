@@ -148,6 +148,25 @@ def test_get_existing_content_hash_returns_stored_hash(db_session):
     assert get_existing_content_hash(db_session, "email", "msg-1") == "hash1"
 
 
+def test_get_existing_content_hash_returns_none_for_soft_deleted_document(db_session):
+    upsert_document(
+        db_session,
+        source_type="email",
+        source_item_id="msg-1",
+        source_owner="alice@company.com",
+        title="Subject",
+        author="alice@company.com",
+        file_type="email",
+        content_hash="hash1",
+        chunks=[Chunk(index=0, content="body")],
+        embeddings=[[0.1] * 1024],
+    )
+
+    soft_delete_document(db_session, "email", "msg-1")
+
+    assert get_existing_content_hash(db_session, "email", "msg-1") is None
+
+
 def test_soft_delete_document_sets_deleted_at(db_session):
     upsert_document(
         db_session,

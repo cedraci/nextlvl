@@ -44,7 +44,9 @@ def get_existing_content_hash(
     session: Session, source_type: str, source_item_id: str
 ) -> str | None:
     stmt = select(Document.content_hash).where(
-        Document.source_type == source_type, Document.source_item_id == source_item_id
+        Document.source_type == source_type,
+        Document.source_item_id == source_item_id,
+        Document.deleted_at.is_(None),
     )
     return session.execute(stmt).scalar_one_or_none()
 
