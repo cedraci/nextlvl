@@ -44,12 +44,43 @@ class _BrokenDeltaClient(_FakeDeltaClient):
         raise RuntimeError("Graph API exploded")
 
 
+class _PartiallyBrokenDeltaClient(_FakeDeltaClient):
+    """Fails only for one specific item_id; others succeed normally."""
+
+    def __init__(self, *, failing_item_id, **kwargs):
+        super().__init__(**kwargs)
+        self._failing_item_id = failing_item_id
+
+    def download_message(self, mailbox, message_id):
+        if message_id == self._failing_item_id:
+            raise RuntimeError("Graph API exploded")
+        return self.messages[message_id]
+
+    def download_drive_item_content(self, site_id, item_id):
+        if item_id == self._failing_item_id:
+            raise RuntimeError("Graph API exploded")
+        return self.drive_files[item_id]
+
+
+class _DeltaFetchFailsClient(_FakeDeltaClient):
+    def sync_mailbox_messages(self, mailbox, delta_token):
+        raise RuntimeError("Graph API delta endpoint down")
+
+    def sync_site_drive_items(self, site_id, delta_token):
+        raise RuntimeError("Graph API delta endpoint down")
+
+
 class _FakeAlertClient:
     def __init__(self):
         self.sent = []
 
     def send_mail(self, *, to, subject, body):
         self.sent.append({"to": to, "subject": subject, "body": body})
+
+
+class _AlwaysFailingAlertClient:
+    def send_mail(self, *, to, subject, body):
+        raise RuntimeError("SMTP relay unreachable")
 
 
 class _FakeEmbedder:
@@ -165,6 +196,92 @@ def test_sync_mailbox_advances_delta_token_even_after_item_failure(db_session):
 
     state = get_sync_state(db_session, "email", "alice@company.com")
     assert state.delta_token == "new-token-456"
+
+
+def test_sync_mailbox_isolates_failing_item_from_succeeding_item_in_same_batch(db_session):
+    delta_client = _PartiallyBrokenDeltaClient(
+        failing_item_id="msg-bad",
+        mailbox_items=[
+            DeltaItem(item_id="msg-bad", deleted=False, raw={}),
+            DeltaItem(item_id="msg-good", deleted=False, raw={}),
+        ],
+        messages={"msg-good": ("Good subject", "Good body")},
+    )
+    alert_client = _FakeAlertClient()
+
+    sync_mailbox(db_session, delta_client, _FakeEmbedder(), alert_client, "ops@company.com", "alice@company.com")
+
+    assert len(alert_client.sent) == 1
+    assert "msg-bad" in alert_client.sent[0]["subject"]
+    doc = db_session.execute(select(Document).where(Document.source_item_id == "msg-good")).scalar_one()
+    assert doc.title == "Good subject"
+    assert db_session.execute(select(Document).where(Document.source_item_id == "msg-bad")).scalar_one_or_none() is None
+
+
+def test_sync_site_isolates_failing_item_from_succeeding_item_in_same_batch(db_session, tmp_path):
+    from docx import Document as DocxDocument
+
+    docx_path = tmp_path / "mandate.docx"
+    doc = DocxDocument()
+    doc.add_paragraph("This mandate governs the account.")
+    doc.save(docx_path)
+    file_bytes = docx_path.read_bytes()
+
+    delta_client = _PartiallyBrokenDeltaClient(
+        failing_item_id="file-bad",
+        site_items=[
+            DeltaItem(item_id="file-bad", deleted=False, raw={"name": "bad.docx"}),
+            DeltaItem(item_id="file-good", deleted=False, raw={"name": "mandate.docx"}),
+        ],
+        drive_files={"file-good": file_bytes},
+    )
+    alert_client = _FakeAlertClient()
+
+    sync_site(db_session, delta_client, _FakeEmbedder(), alert_client, "ops@company.com", "site-1")
+
+    assert len(alert_client.sent) == 1
+    assert "file-bad" in alert_client.sent[0]["subject"]
+    stored = db_session.execute(select(Document).where(Document.source_item_id == "file-good")).scalar_one()
+    assert stored.title == "mandate.docx"
+    assert db_session.execute(select(Document).where(Document.source_item_id == "file-bad")).scalar_one_or_none() is None
+
+
+def test_sync_mailbox_does_not_advance_delta_token_when_delta_fetch_fails(db_session):
+    delta_client = _DeltaFetchFailsClient()
+
+    sync_mailbox(
+        db_session, delta_client, _FakeEmbedder(), _FakeAlertClient(), "ops@company.com", "alice@company.com"
+    )
+
+    assert get_sync_state(db_session, "email", "alice@company.com") is None
+
+
+def test_sync_site_does_not_advance_delta_token_when_delta_fetch_fails(db_session):
+    delta_client = _DeltaFetchFailsClient()
+
+    sync_site(db_session, delta_client, _FakeEmbedder(), _FakeAlertClient(), "ops@company.com", "site-1")
+
+    assert get_sync_state(db_session, "sharepoint_file", "site-1") is None
+
+
+def test_sync_mailbox_item_failure_survives_alert_send_also_failing(db_session):
+    delta_client = _BrokenDeltaClient(
+        mailbox_items=[DeltaItem(item_id="msg-1", deleted=False, raw={})]
+    )
+
+    sync_mailbox(
+        db_session, delta_client, _FakeEmbedder(), _AlwaysFailingAlertClient(), "ops@company.com", "alice@company.com"
+    )
+
+
+def test_sync_mailbox_delta_fetch_failure_survives_alert_send_also_failing(db_session):
+    delta_client = _DeltaFetchFailsClient()
+
+    sync_mailbox(
+        db_session, delta_client, _FakeEmbedder(), _AlwaysFailingAlertClient(), "ops@company.com", "alice@company.com"
+    )
+
+    assert get_sync_state(db_session, "email", "alice@company.com") is None
 
 
 def test_sync_mailbox_resurrects_soft_deleted_message_with_same_content_hash(db_session):

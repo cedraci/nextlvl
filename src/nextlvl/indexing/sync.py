@@ -48,11 +48,14 @@ def sync_mailbox(
         items, new_delta_token = delta_client.sync_mailbox_messages(mailbox, delta_token)
     except Exception as exc:
         logger.exception("Failed to fetch mailbox delta for %s", mailbox)
-        alert_client.send_mail(
-            to=ops_alert_email,
-            subject=f"Indexing: failed to sync mailbox {mailbox}",
-            body=f"Could not fetch changes for mailbox {mailbox}:\n{exc}",
-        )
+        try:
+            alert_client.send_mail(
+                to=ops_alert_email,
+                subject=f"Indexing: failed to sync mailbox {mailbox}",
+                body=f"Could not fetch changes for mailbox {mailbox}:\n{exc}",
+            )
+        except Exception:
+            logger.exception("Failed to send ops alert for mailbox delta fetch %s", mailbox)
         return
 
     for item in items:
@@ -138,11 +141,14 @@ def sync_site(
         items, new_delta_token = delta_client.sync_site_drive_items(site_id, delta_token)
     except Exception as exc:
         logger.exception("Failed to fetch SharePoint delta for site %s", site_id)
-        alert_client.send_mail(
-            to=ops_alert_email,
-            subject=f"Indexing: failed to sync SharePoint site {site_id}",
-            body=f"Could not fetch changes for site {site_id}:\n{exc}",
-        )
+        try:
+            alert_client.send_mail(
+                to=ops_alert_email,
+                subject=f"Indexing: failed to sync SharePoint site {site_id}",
+                body=f"Could not fetch changes for site {site_id}:\n{exc}",
+            )
+        except Exception:
+            logger.exception("Failed to send ops alert for site delta fetch %s", site_id)
         return
 
     for item in items:
