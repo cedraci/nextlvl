@@ -25,6 +25,8 @@ def test_chunk_text_splits_on_paragraph_boundaries_when_exceeding_chunk_size():
     assert "Paragraph one" in combined
     assert "Paragraph two" in combined
     assert "Paragraph three" in combined
+    for c in chunks:
+        assert len(c.content) <= 40
 
 
 def test_chunk_text_includes_overlap_between_consecutive_chunks():
@@ -35,6 +37,21 @@ def test_chunk_text_includes_overlap_between_consecutive_chunks():
     assert len(chunks) >= 2
     tail = chunks[0].content[-10:]
     assert chunks[1].content.startswith(tail)
+    for c in chunks:
+        assert len(c.content) <= 35
+
+
+def test_chunk_text_hard_splits_an_oversized_non_first_paragraph():
+    text = "\n\n".join(["A" * 20, "B" * 300, "C" * 20])
+
+    chunks = chunk_text(text, chunk_size=40, overlap=10)
+
+    assert len(chunks) > 1
+    for c in chunks:
+        assert len(c.content) <= 40
+    assert chunks[0].content == "A" * 20
+    assert chunks[-1].content == "C" * 20
+    assert any(c.content == "B" * 40 for c in chunks)
 
 
 def test_chunk_text_hard_splits_a_single_paragraph_longer_than_chunk_size():

@@ -32,11 +32,16 @@ def chunk_text(
         if current:
             chunks.append(current)
             overlap_text = current[-overlap:] if overlap > 0 else ""
-            current = f"{overlap_text}\n\n{para}".strip() if overlap_text else para
+            pending = f"{overlap_text}\n\n{para}".strip() if overlap_text else para
+        else:
+            pending = para
+
+        if len(pending) <= chunk_size:
+            current = pending
         else:
             step = max(chunk_size - overlap, 1)
-            for start in range(0, len(para), step):
-                chunks.append(para[start : start + chunk_size])
+            for start in range(0, len(pending), step):
+                chunks.append(pending[start : start + chunk_size])
             current = ""
 
     if current:
