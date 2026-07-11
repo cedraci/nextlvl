@@ -62,6 +62,12 @@ def _do_upsert_document(
     chunks: list[Chunk],
     embeddings: list[list[float]],
 ) -> int:
+    if len(chunks) != len(embeddings):
+        raise ValueError(
+            f"chunks and embeddings must be the same length, got {len(chunks)} chunks "
+            f"and {len(embeddings)} embeddings"
+        )
+
     document_id = session.execute(
         pg_insert(Document)
         .values(

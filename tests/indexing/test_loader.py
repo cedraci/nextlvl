@@ -1,3 +1,4 @@
+import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
@@ -86,6 +87,44 @@ def test_upsert_document_replaces_chunks_on_reindex(db_session):
     ).scalars().all()
     assert len(chunks) == 1
     assert chunks[0].content == "new chunk"
+
+
+def test_upsert_document_with_no_extractable_content_stores_zero_chunks(db_session):
+    doc_id = upsert_document(
+        db_session,
+        source_type="email",
+        source_item_id="msg-empty",
+        source_owner="alice@company.com",
+        title="Empty",
+        author="alice@company.com",
+        file_type="email",
+        content_hash="hash-empty",
+        chunks=[],
+        embeddings=[],
+    )
+
+    doc = db_session.get(Document, doc_id)
+    assert doc is not None
+    chunks = db_session.execute(
+        select(DocumentChunk).where(DocumentChunk.document_id == doc_id)
+    ).scalars().all()
+    assert chunks == []
+
+
+def test_upsert_document_raises_on_mismatched_chunks_and_embeddings_length(db_session):
+    with pytest.raises(ValueError, match="same length"):
+        upsert_document(
+            db_session,
+            source_type="email",
+            source_item_id="msg-mismatch",
+            source_owner="alice@company.com",
+            title="Subject",
+            author="alice@company.com",
+            file_type="email",
+            content_hash="hash1",
+            chunks=[Chunk(index=0, content="a"), Chunk(index=1, content="b")],
+            embeddings=[[0.1] * 1024],
+        )
 
 
 def test_get_existing_content_hash_returns_none_when_absent(db_session):
