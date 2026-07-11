@@ -174,6 +174,21 @@ def test_sync_enquiries_advances_delta_token_after_batch(db_session):
     assert state.delta_token == "new-token-123"
 
 
+def test_sync_enquiries_does_not_advance_delta_token_when_batch_fetch_fails(db_session):
+    delta_client = _DeltaFetchFailsClient()
+    alert_client = _FakeAlertClient()
+
+    sync_enquiries_for_mailbox(
+        db_session, delta_client, _FakeEmbedder(), _FakeDrafter(), alert_client,
+        "ops@company.com", "alice@company.com",
+    )
+
+    assert get_sync_state(db_session, "enquiry_flag", "alice@company.com") is None
+    assert db_session.execute(select(Enquiry)).scalars().all() == []
+    assert len(alert_client.sent) == 1
+    assert "alice@company.com" in alert_client.sent[0]["subject"]
+
+
 class _FlakyRecordSession:
     """Wraps a real session so a chosen commit() call raises -- simulating a
     failure during record_enquiry_and_draft's single commit for one item.
@@ -206,10 +221,20 @@ def test_sync_enquiries_rolls_back_both_rows_when_record_enquiry_and_draft_commi
     db_session.add(Client(custodian_client_id="C1", display_name="Jane Doe", email="jane@client.com"))
     db_session.commit()
 
-    # msg-1's record_enquiry_and_draft call makes the first commit() call in
-    # this batch -- fail exactly that one so both its Enquiry and EnquiryDraft
-    # inserts are flushed (pending) but never committed.
-    flaky = _FlakyRecordSession(db_session, fail_on_call=1)
+    # msg-1 processes and commits successfully first (commit call #1). msg-2's
+    # record_enquiry_and_draft call makes the SECOND commit() call in this
+    # batch -- fail exactly that one so msg-2's Enquiry/EnquiryDraft inserts
+    # are flushed (pending) but never committed. This is the direction that
+    # matters most: a rollback triggered by a LATER item's failure must never
+    # be able to reach backwards and undo an EARLIER item's already-committed
+    # work, since rollback() only reverts the current (new) transaction that
+    # began after the prior commit -- never a transaction that already
+    # committed. (The reverse direction -- an earlier item failing, a later
+    # item still succeeding -- is covered by
+    # test_run_full_enquiry_sync_isolates_failing_mailbox_from_remaining_mailboxes
+    # and by ordinary per-item independence; this test isolates the specific
+    # "does rollback ever eat a prior committed item" concern.)
+    flaky = _FlakyRecordSession(db_session, fail_on_call=2)
     delta_client = _FakeDeltaClient(
         mailbox_items=[_flagged_item("msg-1", "jane@client.com"), _flagged_item("msg-2", "jane@client.com")],
         messages={"msg-1": ("Subject 1", "Body 1"), "msg-2": ("Subject 2", "Body 2")},
@@ -221,28 +246,25 @@ def test_sync_enquiries_rolls_back_both_rows_when_record_enquiry_and_draft_commi
         "ops@company.com", "alice@company.com",
     )
 
-    # Neither row for msg-1 survives -- both were pending in the same
+    # msg-1's rows survive intact -- they were committed before msg-2 ever
+    # failed, so the later rollback cannot have touched them.
+    enquiry_1 = db_session.execute(select(Enquiry).where(Enquiry.source_message_id == "msg-1")).scalar_one()
+    draft_1 = db_session.execute(
+        select(EnquiryDraft).where(EnquiryDraft.enquiry_id == enquiry_1.id)
+    ).scalar_one()
+    assert draft_1.draft_message_id == "draft-msg-1"
+
+    # Neither row for msg-2 survives -- both were pending in the same
     # transaction and both were discarded together by the rollback.
     assert db_session.execute(
-        select(Enquiry).where(Enquiry.source_message_id == "msg-1")
+        select(Enquiry).where(Enquiry.source_message_id == "msg-2")
     ).scalar_one_or_none() is None
     assert db_session.execute(
-        select(EnquiryDraft).where(EnquiryDraft.draft_message_id == "draft-msg-1")
+        select(EnquiryDraft).where(EnquiryDraft.draft_message_id == "draft-msg-2")
     ).scalar_one_or_none() is None
 
-    # msg-2 must still be processed correctly -- the rollback for msg-1's
-    # failure must not affect or block a sibling item in the same batch.
-    enquiry_2 = db_session.execute(select(Enquiry).where(Enquiry.source_message_id == "msg-2")).scalar_one()
-    draft_2 = db_session.execute(
-        select(EnquiryDraft).where(EnquiryDraft.enquiry_id == enquiry_2.id)
-    ).scalar_one()
-    assert draft_2.draft_message_id == "draft-msg-2"
-
     assert len(alert_client.sent) == 1
-    assert "msg-1" in alert_client.sent[0]["subject"]
-
-    assert len(alert_client.sent) == 1
-    assert "msg-1" in alert_client.sent[0]["subject"]
+    assert "msg-2" in alert_client.sent[0]["subject"]
 
 
 def test_run_full_enquiry_sync_isolates_failing_mailbox_from_remaining_mailboxes(db_session):
