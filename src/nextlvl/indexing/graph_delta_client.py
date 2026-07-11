@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import httpx
 import msal
@@ -150,3 +151,45 @@ class GraphDeltaClient:
     def download_drive_item_content(self, site_id: str, item_id: str) -> bytes:
         response = self._request("GET", f"/sites/{site_id}/drive/items/{item_id}/content")
         return response.content
+
+    def create_draft_reply(self, mailbox: str, message_id: str, body_text: str) -> str:
+        reply = self._request(
+            "POST", f"/users/{mailbox}/messages/{message_id}/createReply"
+        ).json()
+        draft_id = reply["id"]
+        self._request(
+            "PATCH",
+            f"/users/{mailbox}/messages/{draft_id}",
+            json={"body": {"contentType": "Text", "content": body_text}},
+        )
+        return draft_id
+
+    def get_message(self, mailbox: str, message_id: str) -> dict | None:
+        try:
+            response = self._request(
+                "GET",
+                f"/users/{mailbox}/messages/{message_id}",
+                params={"$select": "id,isDraft,conversationId,body"},
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None
+            raise
+        return response.json()
+
+    def find_sent_message_in_conversation(
+        self, mailbox: str, conversation_id: str, sent_after: datetime
+    ) -> dict | None:
+        sent_after_iso = sent_after.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        response = self._request(
+            "GET",
+            f"/users/{mailbox}/mailFolders/sentitems/messages",
+            params={
+                "$filter": f"conversationId eq '{conversation_id}' and sentDateTime ge {sent_after_iso}",
+                "$select": "id,body,sentDateTime",
+                "$orderby": "sentDateTime asc",
+                "$top": "1",
+            },
+        )
+        messages = response.json().get("value", [])
+        return messages[0] if messages else None

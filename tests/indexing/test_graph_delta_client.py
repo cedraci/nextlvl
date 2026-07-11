@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import httpx
 import pytest
 
@@ -219,3 +221,78 @@ def test_delta_sync_retries_on_transient_5xx(mock_token):
 
     assert items == []
     assert call_count["n"] == 2
+
+
+def test_create_draft_reply_creates_then_patches_body(mock_token):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        if request.method == "POST" and request.url.path.endswith("/createReply"):
+            return httpx.Response(201, json={"id": "draft-msg-1"})
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"id": "draft-msg-1"})
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    client = _client_with_transport(httpx.MockTransport(handler))
+    draft_id = client.create_draft_reply("alice@company.com", "msg-1", "Thanks for reaching out.")
+
+    assert draft_id == "draft-msg-1"
+    assert calls[0][0] == "POST"
+    assert calls[0][1].endswith("/users/alice@company.com/messages/msg-1/createReply")
+    assert calls[1][0] == "PATCH"
+    assert calls[1][1].endswith("/users/alice@company.com/messages/draft-msg-1")
+
+
+def test_get_message_returns_payload_when_found(mock_token):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"id": "msg-1", "isDraft": True, "conversationId": "conv-1", "body": {"content": "hi"}}
+        )
+
+    client = _client_with_transport(httpx.MockTransport(handler))
+    result = client.get_message("alice@company.com", "msg-1")
+
+    assert result == {"id": "msg-1", "isDraft": True, "conversationId": "conv-1", "body": {"content": "hi"}}
+
+
+def test_get_message_returns_none_on_404(mock_token):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    client = _client_with_transport(httpx.MockTransport(handler))
+    result = client.get_message("alice@company.com", "missing-msg")
+
+    assert result is None
+
+
+def test_find_sent_message_in_conversation_returns_first_match(mock_token):
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={"value": [{"id": "sent-1", "body": {"content": "Sent reply text"}, "sentDateTime": "2026-07-11T10:00:00Z"}]},
+        )
+
+    client = _client_with_transport(httpx.MockTransport(handler))
+    result = client.find_sent_message_in_conversation(
+        "alice@company.com", "conv-1", datetime(2026, 7, 11, tzinfo=timezone.utc)
+    )
+
+    assert result == {"id": "sent-1", "body": {"content": "Sent reply text"}, "sentDateTime": "2026-07-11T10:00:00Z"}
+    assert "conv-1" in captured["url"]
+    assert "sentitems" in captured["url"]
+
+
+def test_find_sent_message_in_conversation_returns_none_when_no_match(mock_token):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"value": []})
+
+    client = _client_with_transport(httpx.MockTransport(handler))
+    result = client.find_sent_message_in_conversation(
+        "alice@company.com", "conv-1", datetime(2026, 7, 11, tzinfo=timezone.utc)
+    )
+
+    assert result is None
