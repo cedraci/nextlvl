@@ -64,7 +64,12 @@ def test_alembic_migration_creates_expected_tables():
     # with `Base.metadata.create_all()` (used by the `engine` fixture) if both
     # ran against the same database. Spinning up a fresh container here makes
     # this test order-independent.
-    with PostgresContainer("postgres:16-alpine", driver="psycopg") as postgres_container:
+    #
+    # Uses the pgvector image (not plain postgres:16-alpine): this test runs
+    # migrations to "head", which as of the content-indexing schema (0002)
+    # includes `CREATE EXTENSION vector`, so the container must have the
+    # extension available.
+    with PostgresContainer("pgvector/pgvector:pg16", driver="psycopg") as postgres_container:
         url = postgres_container.get_connection_url()
         cfg = Config("alembic.ini")
         cfg.set_main_option("sqlalchemy.url", url)

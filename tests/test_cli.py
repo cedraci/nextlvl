@@ -15,6 +15,9 @@ def fake_settings():
         graph_client_secret="s",
         custodian_mailbox="mailbox@company.com",
         ops_alert_email="ops@company.com",
+        ollama_embedding_model="mxbai-embed-large",
+        alert_sender_mailbox="alerts@company.com",
+        ollama_base_url="http://localhost:11434",
     )
 
 
