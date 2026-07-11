@@ -33,6 +33,34 @@ timer-triggered function with a daily CRON schedule
 phase; `main()` is already side-effect-free enough to call directly
 from one with no changes.
 
+## Running the content indexing pipeline
+
+### Prerequisites
+
+- Ollama installed and running, with the embedding model pulled:
+  ```bash
+  ollama pull mxbai-embed-large
+  ```
+- Tesseract OCR installed (for scanned PDF pages):
+  - Windows: `choco install tesseract`
+  - Linux: `apt install tesseract-ocr`
+- The `vector` PostgreSQL extension available (the `pgvector/pgvector:pg16`
+  Docker image, or an equivalent managed Postgres with pgvector support).
+
+### Running
+
+```bash
+alembic upgrade head       # applies the documents/document_chunks/sync_state schema
+nextlvl-index               # syncs all mailboxes and SharePoint sites since last run
+```
+
+### Scheduled deployment
+
+Same pattern as the custodian ingestion pipeline (see above) — add a cron
+entry or Azure Function timer trigger calling `nextlvl-index` on a schedule
+(e.g. hourly, since this pipeline uses incremental delta sync and is safe
+to run more frequently than the once-daily custodian job).
+
 ## Testing
 
 Requires Docker (for the ephemeral test PostgreSQL container):
