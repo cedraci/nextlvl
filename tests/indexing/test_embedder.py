@@ -78,3 +78,18 @@ def test_embed_batch_raises_after_exhausting_retries():
 
     with pytest.raises(httpx.HTTPStatusError):
         embedder.embed_batch(["hello"])
+
+
+def test_embed_batch_does_not_retry_on_non_retryable_4xx():
+    call_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
+        return httpx.Response(404)
+
+    embedder = _embedder_with_transport(httpx.MockTransport(handler))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        embedder.embed_batch(["hello"])
+
+    assert call_count["n"] == 1
