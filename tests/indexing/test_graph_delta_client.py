@@ -266,6 +266,16 @@ def test_get_message_returns_none_on_404(mock_token):
     assert result is None
 
 
+def test_get_message_propagates_non_404_error(mock_token):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": {"message": "forbidden"}})
+
+    client = _client_with_transport(httpx.MockTransport(handler))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.get_message("alice@company.com", "msg-1")
+
+
 def test_find_sent_message_in_conversation_returns_first_match(mock_token):
     captured = {}
 
