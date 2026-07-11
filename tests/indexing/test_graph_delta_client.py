@@ -1,7 +1,12 @@
 import httpx
 import pytest
 
-from nextlvl.indexing.graph_delta_client import DeltaItem, GraphDeltaAuthError, GraphDeltaClient
+from nextlvl.indexing.graph_delta_client import (
+    DeltaItem,
+    GraphDeltaAuthError,
+    GraphDeltaClient,
+    GraphDeltaSyncError,
+)
 
 
 # msal.ConfidentialClientApplication.__init__ always performs a live "tenant
@@ -43,6 +48,28 @@ def test_list_mail_users_filters_out_users_without_mail(mock_token):
     client = _client_with_transport(httpx.MockTransport(handler))
     result = client.list_mail_users()
 
+    assert result == ["alice@company.com", "bob@company.com"]
+
+
+def test_list_mail_users_follows_next_link_across_pages(mock_token):
+    call_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "value": [{"mail": "alice@company.com"}],
+                    "@odata.nextLink": "https://graph.microsoft.com/v1.0/users?page=2",
+                },
+            )
+        return httpx.Response(200, json={"value": [{"mail": "bob@company.com"}]})
+
+    client = _client_with_transport(httpx.MockTransport(handler))
+    result = client.list_mail_users()
+
+    assert call_count["n"] == 2
     assert result == ["alice@company.com", "bob@company.com"]
 
 
@@ -160,6 +187,16 @@ def test_get_token_raises_graph_delta_auth_error_on_failure(monkeypatch):
 
     with pytest.raises(GraphDeltaAuthError, match="bad secret"):
         client.list_mail_users()
+
+
+def test_sync_mailbox_messages_raises_on_malformed_final_page(mock_token):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"value": [{"id": "msg-1"}]})
+
+    client = _client_with_transport(httpx.MockTransport(handler))
+
+    with pytest.raises(GraphDeltaSyncError, match="neither @odata.nextLink nor @odata.deltaLink"):
+        client.sync_mailbox_messages("alice@company.com", delta_token=None)
 
 
 def test_delta_sync_retries_on_transient_5xx(mock_token):

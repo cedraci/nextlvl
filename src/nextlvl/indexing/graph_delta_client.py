@@ -14,6 +14,10 @@ class GraphDeltaAuthError(Exception):
     pass
 
 
+class GraphDeltaSyncError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class DeltaItem:
     item_id: str
@@ -86,19 +90,36 @@ class GraphDeltaClient:
                 new_delta_token = payload["@odata.deltaLink"]
                 url = None
             else:
-                url = None
+                raise GraphDeltaSyncError(
+                    f"Graph delta response for {start_url!r} had neither "
+                    "@odata.nextLink nor @odata.deltaLink; refusing to return "
+                    "an empty delta token that could be persisted as if the "
+                    "sync succeeded"
+                )
 
         return items, new_delta_token
 
+    def _list_paginate(self, start_url: str, params: dict | None = None) -> list[dict]:
+        items: list[dict] = []
+        url: str | None = start_url
+        first_request = True
+
+        while url:
+            response = self._request("GET", url, params=params if first_request else None)
+            first_request = False
+            payload = response.json()
+            items.extend(payload.get("value", []))
+            url = payload.get("@odata.nextLink")
+
+        return items
+
     def list_mail_users(self) -> list[str]:
-        response = self._request(
-            "GET", "/users", params={"$select": "mail", "$filter": "mail ne null"}
-        )
-        return [u["mail"] for u in response.json().get("value", []) if u.get("mail")]
+        users = self._list_paginate("/users", params={"$select": "mail", "$filter": "mail ne null"})
+        return [u["mail"] for u in users if u.get("mail")]
 
     def list_sharepoint_sites(self) -> list[str]:
-        response = self._request("GET", "/sites", params={"search": "*"})
-        return [s["id"] for s in response.json().get("value", [])]
+        sites = self._list_paginate("/sites", params={"search": "*"})
+        return [s["id"] for s in sites]
 
     def sync_mailbox_messages(
         self, mailbox: str, delta_token: str | None
