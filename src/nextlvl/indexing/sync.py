@@ -115,6 +115,15 @@ def _process_mailbox_item(
             embeddings=embeddings,
         )
     except Exception as exc:
+        # A failure can occur after a pending (uncommitted) write has already
+        # been sent to the shared session (e.g. the Document upsert statement
+        # succeeds but a subsequent chunk insert raises before the per-item
+        # commit in _do_upsert_document runs). Without rolling back here, that
+        # pending write would sit in the session and get silently flushed by
+        # whatever the next successful commit happens to be, leaving a
+        # phantom, unsearchable, never-retried Document row behind. Roll back
+        # unconditionally so the session starts clean for the next item.
+        session.rollback()
         logger.exception("Failed to index mailbox item %s in %s", item.item_id, mailbox)
         try:
             alert_client.send_mail(
@@ -221,6 +230,11 @@ def _process_site_item(
             embeddings=embeddings,
         )
     except Exception as exc:
+        # See the matching comment in _process_mailbox_item: without an
+        # unconditional rollback here, a pending (uncommitted) write left in
+        # the shared session by a mid-upsert failure would be silently
+        # flushed by a later, unrelated commit.
+        session.rollback()
         logger.exception("Failed to index SharePoint item %s in site %s", item.item_id, site_id)
         try:
             alert_client.send_mail(
@@ -240,7 +254,38 @@ def run_full_sync(
     ops_alert_email: str,
 ) -> None:
     for mailbox in delta_client.list_mail_users():
-        sync_mailbox(session, delta_client, embedder, alert_client, ops_alert_email, mailbox)
+        try:
+            sync_mailbox(session, delta_client, embedder, alert_client, ops_alert_email, mailbox)
+        except Exception as exc:
+            # sync_mailbox already isolates per-item failures internally, but
+            # nothing protects run_full_sync from an exception escaping the
+            # whole call (e.g. a DB error from get_sync_state/update_sync_state,
+            # which run outside any try/except). Without this, one broken
+            # mailbox would abort the entire run and silently skip every
+            # remaining mailbox/site, violating the "sources sync
+            # independently" design intent.
+            session.rollback()
+            logger.exception("Failed to sync mailbox %s; continuing with remaining sources", mailbox)
+            try:
+                alert_client.send_mail(
+                    to=ops_alert_email,
+                    subject=f"Indexing: mailbox sync {mailbox} failed unexpectedly",
+                    body=f"Syncing mailbox {mailbox} raised an unhandled error:\n{exc}",
+                )
+            except Exception:
+                logger.exception("Failed to send ops alert for mailbox sync failure %s", mailbox)
 
     for site_id in delta_client.list_sharepoint_sites():
-        sync_site(session, delta_client, embedder, alert_client, ops_alert_email, site_id)
+        try:
+            sync_site(session, delta_client, embedder, alert_client, ops_alert_email, site_id)
+        except Exception as exc:
+            session.rollback()
+            logger.exception("Failed to sync SharePoint site %s; continuing with remaining sources", site_id)
+            try:
+                alert_client.send_mail(
+                    to=ops_alert_email,
+                    subject=f"Indexing: SharePoint site sync {site_id} failed unexpectedly",
+                    body=f"Syncing site {site_id} raised an unhandled error:\n{exc}",
+                )
+            except Exception:
+                logger.exception("Failed to send ops alert for site sync failure %s", site_id)

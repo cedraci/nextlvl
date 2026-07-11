@@ -152,7 +152,10 @@ def test_sync_site_drive_items_returns_items(mock_token):
 
 
 def test_download_message_returns_subject_and_body(mock_token):
+    captured_requests = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
         return httpx.Response(
             200, json={"subject": "Portfolio question", "body": {"content": "What's my balance?"}}
         )
@@ -162,6 +165,9 @@ def test_download_message_returns_subject_and_body(mock_token):
 
     assert subject == "Portfolio question"
     assert body == "What's my balance?"
+    # Without this header Graph defaults to returning body.content as HTML,
+    # which would pollute the vector/keyword search indexes with markup.
+    assert captured_requests[0].headers["prefer"] == 'outlook.body-content-type="text"'
 
 
 def test_download_drive_item_content_returns_raw_bytes(mock_token):

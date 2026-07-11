@@ -134,8 +134,15 @@ class GraphDeltaClient:
         return self._delta_paginate(start_url)
 
     def download_message(self, mailbox: str, message_id: str) -> tuple[str, str]:
+        # Without this header Graph returns body.content as HTML by default,
+        # which then flows unmodified into the chunker, embedder, and
+        # content_tsv full-text column, polluting both the vector and keyword
+        # indexes with markup instead of clean text.
         response = self._request(
-            "GET", f"/users/{mailbox}/messages/{message_id}", params={"$select": "subject,body"}
+            "GET",
+            f"/users/{mailbox}/messages/{message_id}",
+            params={"$select": "subject,body"},
+            headers={"Prefer": 'outlook.body-content-type="text"'},
         )
         payload = response.json()
         return payload.get("subject", ""), payload.get("body", {}).get("content", "")

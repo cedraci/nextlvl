@@ -30,6 +30,44 @@ def test_parse_pdf_extracts_text_layer(tmp_path):
     assert "Hello from a real PDF text layer" in result.text
 
 
+def test_parse_pdf_closes_document_handle_when_extraction_raises_partway_through(tmp_path, monkeypatch):
+    # Regression test for the resource-leak finding: parse_pdf must close the
+    # fitz document on every exit path, not just the happy path. Without the
+    # try/finally around the page loop, a failure partway through a
+    # multi-page document (e.g. an OCR/extraction error) would leave the fitz
+    # handle open. sync.py's _process_site_item unlinks the downloaded
+    # temp file in a `finally` block immediately after the parser
+    # returns/raises; on Windows an unclosed handle on that same path turns
+    # that unlink into a PermissionError, masking the real parser exception.
+    # A PermissionError-free unlink right after the raised exception is the
+    # most direct proxy for "the handle was actually closed" available here.
+    pdf_path = tmp_path / "multi_page.pdf"
+    doc = fitz.open()
+    page1 = doc.new_page()
+    page1.insert_text((72, 72), "Page one has a real text layer")
+    doc.new_page()
+    doc.save(pdf_path)
+    doc.close()
+
+    original_get_text = fitz.Page.get_text
+    call_count = {"n": 0}
+
+    def flaky_get_text(self, *args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise RuntimeError("simulated extraction failure partway through")
+        return original_get_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(fitz.Page, "get_text", flaky_get_text)
+
+    with pytest.raises(RuntimeError, match="simulated extraction failure"):
+        parse_pdf(pdf_path)
+
+    # If the fitz handle were still open, this would raise PermissionError
+    # on Windows instead of succeeding.
+    pdf_path.unlink()
+
+
 def test_parse_pdf_raises_on_empty_document(tmp_path):
     pdf_path = tmp_path / "empty.pdf"
     doc = fitz.open()

@@ -70,6 +70,46 @@ class _DeltaFetchFailsClient(_FakeDeltaClient):
         raise RuntimeError("Graph API delta endpoint down")
 
 
+class _SourceRaisesUnexpectedlyClient(_FakeDeltaClient):
+    """Simulates an exception escaping a whole sync_mailbox/sync_site call
+    for one specific mailbox/site (e.g. a DB error from get_sync_state /
+    update_sync_state, which run outside any per-item try/except), while
+    every other source in the batch behaves normally. Raising from
+    sync_mailbox_messages itself is the simplest way to make an exception
+    escape all the way out of sync_mailbox for that one mailbox, since that
+    call is what run_full_sync -> sync_mailbox invokes right after
+    get_sync_state.
+    """
+
+    def __init__(
+        self,
+        *,
+        failing_mailbox=None,
+        failing_site=None,
+        mailbox_items_by_mailbox=None,
+        site_items_by_site=None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self._failing_mailbox = failing_mailbox
+        self._failing_site = failing_site
+        self._mailbox_items_by_mailbox = mailbox_items_by_mailbox or {}
+        self._site_items_by_site = site_items_by_site or {}
+
+    def sync_mailbox_messages(self, mailbox, delta_token):
+        if mailbox == self._failing_mailbox:
+            raise RuntimeError("unexpected DB error syncing this mailbox")
+        return self._mailbox_items_by_mailbox.get(mailbox, []), self.mailbox_new_token
+
+    def sync_site_drive_items(self, site_id, delta_token):
+        if site_id == self._failing_site:
+            raise RuntimeError("unexpected DB error syncing this site")
+        return self._site_items_by_site.get(site_id, []), self.site_new_token
+
+    def download_message(self, mailbox, message_id):
+        return self.messages[message_id]
+
+
 class _FakeAlertClient:
     def __init__(self):
         self.sent = []
@@ -89,6 +129,28 @@ class _FakeEmbedder:
 
     def embed_batch(self, texts):
         self.call_count += 1
+        return [[0.1] * 1024 for _ in texts]
+
+
+class _WrongDimensionEmbedder:
+    """Returns embedding vectors of the wrong pgvector dimension for chunks
+    whose content contains a marker string; all other chunks get correctly
+    sized vectors. Used to simulate a failure that occurs AFTER the Document
+    row's INSERT ... ON CONFLICT has been sent to the session inside
+    _do_upsert_document (during the chunk insert), rather than before any DB
+    write at all -- pgvector raises a client-side error on the wrong-sized
+    vector, but only once the Document upsert statement has already been
+    executed against the shared session.
+    """
+
+    def __init__(self, *, bad_marker: str):
+        self._bad_marker = bad_marker
+        self.call_count = 0
+
+    def embed_batch(self, texts):
+        self.call_count += 1
+        if any(self._bad_marker in t for t in texts):
+            return [[0.1, 0.2, 0.3] for _ in texts]
         return [[0.1] * 1024 for _ in texts]
 
 
@@ -216,6 +278,83 @@ def test_sync_mailbox_isolates_failing_item_from_succeeding_item_in_same_batch(d
     doc = db_session.execute(select(Document).where(Document.source_item_id == "msg-good")).scalar_one()
     assert doc.title == "Good subject"
     assert db_session.execute(select(Document).where(Document.source_item_id == "msg-bad")).scalar_one_or_none() is None
+
+
+def test_sync_mailbox_does_not_leave_phantom_document_when_chunk_insert_fails_after_document_upsert(
+    db_session,
+):
+    # Regression test for C1: _do_upsert_document sends the Document
+    # INSERT ... ON CONFLICT to the session, then (in a later statement)
+    # inserts the DocumentChunk rows, and only commits at the very end. If
+    # the chunk insert raises (here: pgvector rejects a wrong-dimension
+    # embedding) *after* the Document statement was already executed but
+    # *before* that call's own commit, the pending Document write must not
+    # survive -- otherwise it gets silently flushed by whichever commit
+    # happens next (here: msg-good's own successful upsert), leaving a
+    # phantom, unsearchable, never-retried Document row for msg-bad.
+    delta_client = _FakeDeltaClient(
+        mailbox_items=[
+            DeltaItem(item_id="msg-bad", deleted=False, raw={}),
+            DeltaItem(item_id="msg-good", deleted=False, raw={}),
+        ],
+        messages={
+            "msg-bad": ("Bad subject", "BADDIM body content that will fail to embed correctly"),
+            "msg-good": ("Good subject", "Good body content"),
+        },
+    )
+    embedder = _WrongDimensionEmbedder(bad_marker="BADDIM")
+    alert_client = _FakeAlertClient()
+
+    sync_mailbox(db_session, delta_client, embedder, alert_client, "ops@company.com", "alice@company.com")
+
+    # (a) no Document row exists for the failed item -- not even a phantom
+    # one with content_hash set and zero chunks.
+    assert (
+        db_session.execute(select(Document).where(Document.source_item_id == "msg-bad")).scalar_one_or_none()
+        is None
+    )
+    # (b) ops was still alerted about the failure.
+    assert len(alert_client.sent) == 1
+    assert "msg-bad" in alert_client.sent[0]["subject"]
+    # (c) the second, valid item in the same batch (and same session) is
+    # still correctly created -- the rollback for msg-bad's failure did not
+    # also destroy or block msg-good's work.
+    doc = db_session.execute(select(Document).where(Document.source_item_id == "msg-good")).scalar_one()
+    assert doc.title == "Good subject"
+
+
+def test_sync_mailbox_rollback_of_later_failure_does_not_undo_earlier_committed_item(db_session):
+    # Complementary ordering to the test above: here the GOOD item is
+    # processed first (and commits successfully) and the BAD item fails
+    # afterwards in the same batch/session. This proves that rolling back
+    # the session to clean up the bad item's pending work does not also
+    # revert the previous item's already-committed row -- SQLAlchemy/Postgres
+    # rollback only discards the current (uncommitted) transaction state, and
+    # _do_upsert_document commits per-item on success before the next item is
+    # ever processed.
+    delta_client = _FakeDeltaClient(
+        mailbox_items=[
+            DeltaItem(item_id="msg-good", deleted=False, raw={}),
+            DeltaItem(item_id="msg-bad", deleted=False, raw={}),
+        ],
+        messages={
+            "msg-good": ("Good subject", "Good body content"),
+            "msg-bad": ("Bad subject", "BADDIM body content that will fail to embed correctly"),
+        },
+    )
+    embedder = _WrongDimensionEmbedder(bad_marker="BADDIM")
+    alert_client = _FakeAlertClient()
+
+    sync_mailbox(db_session, delta_client, embedder, alert_client, "ops@company.com", "alice@company.com")
+
+    doc = db_session.execute(select(Document).where(Document.source_item_id == "msg-good")).scalar_one()
+    assert doc.title == "Good subject"
+    assert (
+        db_session.execute(select(Document).where(Document.source_item_id == "msg-bad")).scalar_one_or_none()
+        is None
+    )
+    assert len(alert_client.sent) == 1
+    assert "msg-bad" in alert_client.sent[0]["subject"]
 
 
 def test_sync_site_isolates_failing_item_from_succeeding_item_in_same_batch(db_session, tmp_path):
@@ -363,3 +502,53 @@ def test_run_full_sync_processes_all_mailboxes_and_sites(db_session):
 
     doc = db_session.execute(select(Document).where(Document.source_item_id == "msg-1")).scalar_one()
     assert doc is not None
+
+
+def test_run_full_sync_isolates_failing_mailbox_from_remaining_sources(db_session):
+    # Regression test for I1: nothing inside sync_mailbox itself protects
+    # run_full_sync from an exception escaping the *whole* sync_mailbox
+    # call (e.g. sync_mailbox_messages raising, or a DB error from
+    # get_sync_state/update_sync_state which run outside any per-item
+    # try/except). Before the fix, that would abort run_full_sync entirely
+    # and silently skip every remaining mailbox -- violating the
+    # "sources sync independently" design intent.
+    delta_client = _SourceRaisesUnexpectedlyClient(
+        mail_users=["broken@company.com", "alice@company.com"],
+        sites=[],
+        failing_mailbox="broken@company.com",
+        mailbox_items_by_mailbox={
+            "alice@company.com": [DeltaItem(item_id="msg-1", deleted=False, raw={})],
+        },
+        messages={"msg-1": ("Subject", "Body")},
+    )
+    alert_client = _FakeAlertClient()
+
+    run_full_sync(db_session, delta_client, _FakeEmbedder(), alert_client, "ops@company.com")
+
+    # The second mailbox's item was still indexed despite the first one's
+    # sync_mailbox call raising.
+    doc = db_session.execute(select(Document).where(Document.source_item_id == "msg-1")).scalar_one()
+    assert doc.title == "Subject"
+    # Ops was alerted about the broken mailbox too.
+    assert any("broken@company.com" in sent["subject"] for sent in alert_client.sent)
+
+
+def test_run_full_sync_isolates_failing_site_from_remaining_sources(db_session):
+    delta_client = _SourceRaisesUnexpectedlyClient(
+        mail_users=[],
+        sites=["broken-site", "site-1"],
+        failing_site="broken-site",
+        site_items_by_site={
+            "site-1": [DeltaItem(item_id="file-1", deleted=False, raw={"name": "notes.txt"})],
+        },
+    )
+    alert_client = _FakeAlertClient()
+
+    # site-1's only item is an unsupported file type, which is sufficient to
+    # prove sync_site ran to completion for site-1 (it advances the delta
+    # token even with nothing to index).
+    run_full_sync(db_session, delta_client, _FakeEmbedder(), alert_client, "ops@company.com")
+
+    assert get_sync_state(db_session, "sharepoint_file", "site-1") is not None
+    assert get_sync_state(db_session, "sharepoint_file", "broken-site") is None
+    assert any("broken-site" in sent["subject"] for sent in alert_client.sent)
