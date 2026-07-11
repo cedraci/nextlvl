@@ -155,7 +155,38 @@ def test_sync_enquiries_alerts_and_continues_on_item_failure(db_session):
 
     assert len(alert_client.sent) == 1
     assert "msg-1" in alert_client.sent[0]["subject"]
-    assert db_session.execute(select(Enquiry)).scalars().all() == []
+
+    # The item's genuine failure must leave a durable audit trace instead of
+    # vanishing with zero DB trace: a real Enquiry row with status="failed"
+    # for this source_message_id, even though no EnquiryDraft was ever
+    # created.
+    enquiry = db_session.execute(select(Enquiry).where(Enquiry.source_message_id == "msg-1")).scalar_one()
+    assert enquiry.status == "failed"
+    assert enquiry.mailbox == "alice@company.com"
+    assert db_session.execute(
+        select(EnquiryDraft).where(EnquiryDraft.enquiry_id == enquiry.id)
+    ).scalar_one_or_none() is None
+
+
+def test_sync_enquiries_records_failed_enquiry_with_matched_client_id(db_session):
+    db_session.add(Client(custodian_client_id="C1", display_name="Jane Doe", email="jane@client.com"))
+    db_session.commit()
+
+    delta_client = _BrokenDeltaClient(mailbox_items=[_flagged_item("msg-1", "jane@client.com")])
+    alert_client = _FakeAlertClient()
+
+    sync_enquiries_for_mailbox(
+        db_session, delta_client, _FakeEmbedder(), _FakeDrafter(), alert_client,
+        "ops@company.com", "alice@company.com",
+    )
+
+    # _BrokenDeltaClient fails in download_message, which runs AFTER client
+    # matching -- so the failed row should still carry the matched client_id
+    # rather than losing that context.
+    enquiry = db_session.execute(select(Enquiry).where(Enquiry.source_message_id == "msg-1")).scalar_one()
+    assert enquiry.status == "failed"
+    client = db_session.execute(select(Client).where(Client.email == "jane@client.com")).scalar_one()
+    assert enquiry.client_id == client.client_id
 
 
 def test_sync_enquiries_advances_delta_token_after_batch(db_session):
@@ -254,13 +285,21 @@ def test_sync_enquiries_rolls_back_both_rows_when_record_enquiry_and_draft_commi
     ).scalar_one()
     assert draft_1.draft_message_id == "draft-msg-1"
 
-    # Neither row for msg-2 survives -- both were pending in the same
-    # transaction and both were discarded together by the rollback.
-    assert db_session.execute(
-        select(Enquiry).where(Enquiry.source_message_id == "msg-2")
-    ).scalar_one_or_none() is None
+    # Neither of msg-2's ORIGINAL rows survives -- both were pending in the
+    # same transaction and both were discarded together by the rollback.
+    # (The failure handler then records its OWN fresh audit row below, via a
+    # separate flush/commit -- that is not a survivor of the rolled-back
+    # transaction, it is new evidence written after the rollback completed.)
     assert db_session.execute(
         select(EnquiryDraft).where(EnquiryDraft.draft_message_id == "draft-msg-2")
+    ).scalar_one_or_none() is None
+
+    # The failure handler records a durable audit row for msg-2 after the
+    # rollback, with status="failed" and no associated EnquiryDraft.
+    enquiry_2 = db_session.execute(select(Enquiry).where(Enquiry.source_message_id == "msg-2")).scalar_one()
+    assert enquiry_2.status == "failed"
+    assert db_session.execute(
+        select(EnquiryDraft).where(EnquiryDraft.enquiry_id == enquiry_2.id)
     ).scalar_one_or_none() is None
 
     assert len(alert_client.sent) == 1

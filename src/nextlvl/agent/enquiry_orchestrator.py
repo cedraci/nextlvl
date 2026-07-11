@@ -5,7 +5,7 @@ import logging
 from sqlalchemy.orm import Session
 
 from nextlvl.agent.client_matcher import match_client_by_email
-from nextlvl.agent.loader import get_existing_enquiry, record_enquiry_and_draft
+from nextlvl.agent.loader import get_existing_enquiry, record_enquiry_and_draft, record_failed_enquiry
 from nextlvl.agent.retriever import fetch_latest_holdings, holdings_to_dicts, search_content
 from nextlvl.indexing.loader import get_sync_state, update_sync_state
 
@@ -79,6 +79,7 @@ def sync_enquiries_for_mailbox(
 
 
 def _process_enquiry_item(session, delta_client, embedder, drafter, alert_client, ops_alert_email, mailbox, item) -> None:
+    client = None
     try:
         if item.deleted:
             return
@@ -126,6 +127,17 @@ def _process_enquiry_item(session, delta_client, embedder, drafter, alert_client
     except Exception as exc:
         session.rollback()
         logger.exception("Failed to process enquiry %s in %s", item.item_id, mailbox)
+        try:
+            record_failed_enquiry(
+                session,
+                mailbox=mailbox,
+                source_message_id=item.item_id,
+                client_id=client.client_id if client is not None else None,
+                error_message=str(exc),
+            )
+        except Exception:
+            session.rollback()
+            logger.exception("Failed to record failed-enquiry audit row for %s", item.item_id)
         try:
             alert_client.send_mail(
                 to=ops_alert_email,

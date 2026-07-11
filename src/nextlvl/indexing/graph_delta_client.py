@@ -170,6 +170,11 @@ class GraphDeltaClient:
                 "GET",
                 f"/users/{mailbox}/messages/{message_id}",
                 params={"$select": "id,isDraft,conversationId,body"},
+                # Without this header Graph returns body.content as HTML by
+                # default, which would make the outcome checker's plain-text
+                # comparison against EnquiryDraft.draft_text (also plain
+                # text) almost always mismatch.
+                headers={"Prefer": 'outlook.body-content-type="text"'},
             )
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
@@ -190,6 +195,9 @@ class GraphDeltaClient:
                 "$orderby": "sentDateTime asc",
                 "$top": "1",
             },
+            # Same rationale as get_message above: keep the body as plain
+            # text so it can be compared directly against draft_text.
+            headers={"Prefer": 'outlook.body-content-type="text"'},
         )
         messages = response.json().get("value", [])
         return messages[0] if messages else None

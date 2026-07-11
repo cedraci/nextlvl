@@ -46,6 +46,28 @@ def test_check_pending_outcomes_marks_sent_when_body_unchanged(db_session):
     assert stored.outcome_checked_at is not None
 
 
+def test_check_pending_outcomes_marks_sent_when_only_whitespace_differs(db_session):
+    # A purely cosmetic re-encoding difference (CRLF line endings, extra
+    # internal spaces) must not be misclassified as an edit -- the outcome
+    # checker should normalize whitespace before comparing.
+    _enquiry_id, draft_id = _seed_enquiry_and_draft(
+        db_session, draft_text="Dear client,\nThank you for reaching out.", draft_message_id="draft-1"
+    )
+    delta_client = _FakeDeltaClient(
+        messages={
+            "draft-1": {
+                "isDraft": False,
+                "body": {"content": "Dear client,\r\n  Thank you   for reaching out.  "},
+            }
+        }
+    )
+
+    check_pending_outcomes(db_session, delta_client)
+
+    stored = db_session.get(EnquiryDraft, draft_id)
+    assert stored.outcome == "sent"
+
+
 def test_check_pending_outcomes_marks_edited_and_sent_when_body_differs(db_session):
     _enquiry_id, draft_id = _seed_enquiry_and_draft(db_session, draft_text="Dear client...", draft_message_id="draft-1")
     delta_client = _FakeDeltaClient(

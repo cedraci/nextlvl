@@ -1,15 +1,17 @@
 from datetime import datetime, timezone
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from nextlvl.agent.loader import (
     get_existing_enquiry,
     get_pending_drafts,
     record_enquiry_and_draft,
+    record_failed_enquiry,
     update_draft_outcome,
 )
-from nextlvl.db.models import Enquiry, EnquiryDraft
+from nextlvl.db.models import Client, Enquiry, EnquiryDraft
 
 
 def test_get_existing_enquiry_returns_none_when_absent(db_session):
@@ -71,6 +73,48 @@ def test_get_existing_enquiry_finds_it_after_record_enquiry_and_draft(db_session
 
     assert found is not None
     assert found.id == enquiry_id
+
+
+def test_record_failed_enquiry_creates_enquiry_row_with_failed_status(db_session):
+    enquiry_id = record_failed_enquiry(
+        db_session,
+        mailbox="alice@company.com",
+        source_message_id="msg-1",
+        client_id=None,
+        error_message="Ollama unreachable: connection refused",
+    )
+
+    enquiry = db_session.get(Enquiry, enquiry_id)
+    assert enquiry is not None
+    assert enquiry.status == "failed"
+    assert enquiry.mailbox == "alice@company.com"
+    assert enquiry.source_message_id == "msg-1"
+    assert enquiry.client_id is None
+    assert enquiry.processed_at is not None
+
+    # No EnquiryDraft row should ever be created for a failed enquiry -- a
+    # draft may never have been generated, and draft_text/draft_message_id
+    # are NOT NULL at the DB level.
+    assert db_session.execute(
+        select(EnquiryDraft).where(EnquiryDraft.enquiry_id == enquiry_id)
+    ).scalar_one_or_none() is None
+
+
+def test_record_failed_enquiry_stores_client_id_when_known(db_session):
+    client = Client(custodian_client_id="C1", display_name="Jane Doe", email="jane@client.com")
+    db_session.add(client)
+    db_session.commit()
+
+    enquiry_id = record_failed_enquiry(
+        db_session,
+        mailbox="alice@company.com",
+        source_message_id="msg-2",
+        client_id=client.client_id,
+        error_message="DB error mid-processing",
+    )
+
+    enquiry = db_session.get(Enquiry, enquiry_id)
+    assert enquiry.client_id == client.client_id
 
 
 def test_get_pending_drafts_returns_only_pending_ones(db_session):

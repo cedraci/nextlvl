@@ -245,7 +245,10 @@ def test_create_draft_reply_creates_then_patches_body(mock_token):
 
 
 def test_get_message_returns_payload_when_found(mock_token):
+    captured_requests = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
         return httpx.Response(
             200, json={"id": "msg-1", "isDraft": True, "conversationId": "conv-1", "body": {"content": "hi"}}
         )
@@ -254,6 +257,10 @@ def test_get_message_returns_payload_when_found(mock_token):
     result = client.get_message("alice@company.com", "msg-1")
 
     assert result == {"id": "msg-1", "isDraft": True, "conversationId": "conv-1", "body": {"content": "hi"}}
+    # Without this header Graph defaults to returning body.content as HTML,
+    # which would make the outcome checker's plain-text comparison against
+    # EnquiryDraft.draft_text almost always mismatch.
+    assert captured_requests[0].headers["prefer"] == 'outlook.body-content-type="text"'
 
 
 def test_get_message_returns_none_on_404(mock_token):
@@ -281,6 +288,7 @@ def test_find_sent_message_in_conversation_returns_first_match(mock_token):
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured["url"] = str(request.url)
+        captured["headers"] = request.headers
         return httpx.Response(
             200,
             json={"value": [{"id": "sent-1", "body": {"content": "Sent reply text"}, "sentDateTime": "2026-07-11T10:00:00Z"}]},
@@ -294,6 +302,9 @@ def test_find_sent_message_in_conversation_returns_first_match(mock_token):
     assert result == {"id": "sent-1", "body": {"content": "Sent reply text"}, "sentDateTime": "2026-07-11T10:00:00Z"}
     assert "conv-1" in captured["url"]
     assert "sentitems" in captured["url"]
+    # Same rationale as get_message/download_message: force plain text so it
+    # can be compared directly against the (plain-text) draft body.
+    assert captured["headers"]["prefer"] == 'outlook.body-content-type="text"'
 
 
 def test_find_sent_message_in_conversation_returns_none_when_no_match(mock_token):

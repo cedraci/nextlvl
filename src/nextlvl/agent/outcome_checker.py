@@ -45,7 +45,16 @@ def _check_single_outcome(session: Session, delta_client, draft) -> None:
         update_draft_outcome(session, draft.id, outcome="discarded")
 
 
+def _normalize_body(text: str) -> str:
+    # Collapse all whitespace (including CRLF vs LF line-ending differences)
+    # so a purely cosmetic re-encoding of the same text isn't misclassified
+    # as an edit.
+    return " ".join(text.split())
+
+
 def _resolve_outcome_from_message(session: Session, draft, message: dict) -> None:
     sent_body = message.get("body", {}).get("content", "")
-    outcome = "sent" if sent_body.strip() == draft.draft_text.strip() else "edited_and_sent"
+    outcome = (
+        "sent" if _normalize_body(sent_body) == _normalize_body(draft.draft_text) else "edited_and_sent"
+    )
     update_draft_outcome(session, draft.id, outcome=outcome)
