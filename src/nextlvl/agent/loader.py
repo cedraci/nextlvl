@@ -60,6 +60,8 @@ def get_pending_drafts(session: Session) -> list[EnquiryDraft]:
 
 def update_draft_outcome(session: Session, draft_id: int, *, outcome: str) -> None:
     draft = session.get(EnquiryDraft, draft_id)
+    if draft is None:
+        raise ValueError(f"No EnquiryDraft found with id={draft_id}")
     draft.outcome = outcome
     draft.outcome_checked_at = datetime.now(timezone.utc)
     session.commit()
