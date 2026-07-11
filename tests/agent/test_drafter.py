@@ -41,13 +41,18 @@ def test_draft_reply_exposes_model_name():
 
 
 def test_draft_reply_raises_on_empty_content():
+    call_count = {"n": 0}
+
     def handler(request: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
         return httpx.Response(200, json={"message": {"role": "assistant", "content": ""}})
 
     drafter = _drafter_with_transport(httpx.MockTransport(handler))
 
     with pytest.raises(DraftingError, match="empty draft"):
         drafter.draft_reply(system_prompt="sys", user_prompt="user")
+
+    assert call_count["n"] == 1
 
 
 def test_draft_reply_retries_on_transient_5xx():
@@ -64,6 +69,21 @@ def test_draft_reply_retries_on_transient_5xx():
 
     assert result == "Recovered reply."
     assert call_count["n"] == 2
+
+
+def test_draft_reply_raises_after_exhausting_retries():
+    call_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
+        return httpx.Response(503)
+
+    drafter = _drafter_with_transport(httpx.MockTransport(handler))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        drafter.draft_reply(system_prompt="sys", user_prompt="user")
+
+    assert call_count["n"] == 3
 
 
 def test_draft_reply_does_not_retry_on_non_retryable_4xx():
