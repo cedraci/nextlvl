@@ -963,9 +963,11 @@ git commit -m "feat: add draft-reply creation and message lookup to Graph delta 
 
 **Interfaces:**
 - Consumes: `Enquiry`, `EnquiryDraft` (Task 1).
-- Produces: `get_existing_enquiry(session, mailbox: str, source_message_id: str) -> Enquiry | None`, `create_enquiry(session, *, mailbox: str, source_message_id: str, client_id: int | None, status: str) -> int` (returns enquiry id), `record_draft(session, *, enquiry_id: int, retrieved_holdings: list[dict], retrieved_chunk_ids: list[int], draft_text: str, model_used: str, draft_message_id: str) -> int` (returns draft id), `get_pending_drafts(session) -> list[EnquiryDraft]`, `update_draft_outcome(session, draft_id: int, *, outcome: str) -> None`.
+- Produces: `get_existing_enquiry(session, mailbox: str, source_message_id: str) -> Enquiry | None`, `record_enquiry_and_draft(session, *, mailbox: str, source_message_id: str, client_id: int | None, status: str, retrieved_holdings: list[dict], retrieved_chunk_ids: list[int], draft_text: str, model_used: str, draft_message_id: str) -> tuple[int, int]` (returns `(enquiry_id, draft_id)`), `get_pending_drafts(session) -> list[EnquiryDraft]`, `update_draft_outcome(session, draft_id: int, *, outcome: str) -> None`.
 
 **Note:** `sync_state` (delta token tracking for the category poll) is NOT duplicated here — the orchestrator (Task 7) reuses `nextlvl.indexing.loader.get_sync_state`/`update_sync_state` directly with `source_type="enquiry_flag"`, since that table and those functions are already generic across source types.
+
+**Design note on why the Enquiry and its Draft are written atomically in one function:** in the orchestrator (Task 7), a real Outlook draft is always created via `GraphDeltaClient.create_draft_reply` BEFORE anything is persisted to the database. If the `Enquiry` row and the `EnquiryDraft` row were written via two separate functions with two separate commits, a failure between them would leave an `Enquiry` row marked `drafted` with no accompanying `EnquiryDraft` audit record — even though a real draft now exists in the employee's mailbox. `record_enquiry_and_draft` writes both rows in a single transaction with one commit, so either both exist or neither does; there is no split-commit window for a caller to observe or accidentally leave behind a half-written audit trail.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -974,10 +976,9 @@ git commit -m "feat: add draft-reply creation and message lookup to Graph delta 
 from datetime import datetime, timezone
 
 from nextlvl.agent.loader import (
-    create_enquiry,
     get_existing_enquiry,
     get_pending_drafts,
-    record_draft,
+    record_enquiry_and_draft,
     update_draft_outcome,
 )
 from nextlvl.db.models import Enquiry, EnquiryDraft
@@ -987,27 +988,13 @@ def test_get_existing_enquiry_returns_none_when_absent(db_session):
     assert get_existing_enquiry(db_session, "alice@company.com", "msg-1") is None
 
 
-def test_create_enquiry_then_get_existing_enquiry_finds_it(db_session):
-    enquiry_id = create_enquiry(
-        db_session, mailbox="alice@company.com", source_message_id="msg-1", client_id=None, status="drafted"
-    )
-
-    found = get_existing_enquiry(db_session, "alice@company.com", "msg-1")
-
-    assert found is not None
-    assert found.id == enquiry_id
-    assert found.status == "drafted"
-    assert found.processed_at is not None
-
-
-def test_record_draft_creates_draft_with_pending_outcome(db_session):
-    enquiry_id = create_enquiry(
-        db_session, mailbox="alice@company.com", source_message_id="msg-1", client_id=None, status="drafted"
-    )
-
-    draft_id = record_draft(
+def test_record_enquiry_and_draft_creates_both_rows_atomically(db_session):
+    enquiry_id, draft_id = record_enquiry_and_draft(
         db_session,
-        enquiry_id=enquiry_id,
+        mailbox="alice@company.com",
+        source_message_id="msg-1",
+        client_id=None,
+        status="drafted",
         retrieved_holdings=[{"instrument_name": "Acme Corp"}],
         retrieved_chunk_ids=[1, 2],
         draft_text="Dear client, ...",
@@ -1015,23 +1002,39 @@ def test_record_draft_creates_draft_with_pending_outcome(db_session):
         draft_message_id="draft-msg-1",
     )
 
-    stored = db_session.get(EnquiryDraft, draft_id)
-    assert stored.enquiry_id == enquiry_id
-    assert stored.retrieved_holdings == [{"instrument_name": "Acme Corp"}]
-    assert stored.outcome == "pending"
+    enquiry = db_session.get(Enquiry, enquiry_id)
+    assert enquiry.status == "drafted"
+    assert enquiry.processed_at is not None
+
+    draft = db_session.get(EnquiryDraft, draft_id)
+    assert draft.enquiry_id == enquiry_id
+    assert draft.retrieved_holdings == [{"instrument_name": "Acme Corp"}]
+    assert draft.outcome == "pending"
+
+
+def test_get_existing_enquiry_finds_it_after_record_enquiry_and_draft(db_session):
+    enquiry_id, _draft_id = record_enquiry_and_draft(
+        db_session, mailbox="alice@company.com", source_message_id="msg-1", client_id=None, status="drafted",
+        retrieved_holdings=[], retrieved_chunk_ids=[], draft_text="text", model_used="llama3.3:70b",
+        draft_message_id="draft-1",
+    )
+
+    found = get_existing_enquiry(db_session, "alice@company.com", "msg-1")
+
+    assert found is not None
+    assert found.id == enquiry_id
 
 
 def test_get_pending_drafts_returns_only_pending_ones(db_session):
-    enquiry_id = create_enquiry(
-        db_session, mailbox="alice@company.com", source_message_id="msg-1", client_id=None, status="drafted"
+    _e1, pending_id = record_enquiry_and_draft(
+        db_session, mailbox="alice@company.com", source_message_id="msg-1", client_id=None, status="drafted",
+        retrieved_holdings=[], retrieved_chunk_ids=[], draft_text="pending draft", model_used="llama3.3:70b",
+        draft_message_id="draft-1",
     )
-    pending_id = record_draft(
-        db_session, enquiry_id=enquiry_id, retrieved_holdings=[], retrieved_chunk_ids=[],
-        draft_text="pending draft", model_used="llama3.3:70b", draft_message_id="draft-1",
-    )
-    resolved_id = record_draft(
-        db_session, enquiry_id=enquiry_id, retrieved_holdings=[], retrieved_chunk_ids=[],
-        draft_text="resolved draft", model_used="llama3.3:70b", draft_message_id="draft-2",
+    _e2, resolved_id = record_enquiry_and_draft(
+        db_session, mailbox="alice@company.com", source_message_id="msg-2", client_id=None, status="drafted",
+        retrieved_holdings=[], retrieved_chunk_ids=[], draft_text="resolved draft", model_used="llama3.3:70b",
+        draft_message_id="draft-2",
     )
     update_draft_outcome(db_session, resolved_id, outcome="sent")
 
@@ -1041,12 +1044,10 @@ def test_get_pending_drafts_returns_only_pending_ones(db_session):
 
 
 def test_update_draft_outcome_sets_outcome_and_checked_at(db_session):
-    enquiry_id = create_enquiry(
-        db_session, mailbox="alice@company.com", source_message_id="msg-1", client_id=None, status="drafted"
-    )
-    draft_id = record_draft(
-        db_session, enquiry_id=enquiry_id, retrieved_holdings=[], retrieved_chunk_ids=[],
-        draft_text="draft text", model_used="llama3.3:70b", draft_message_id="draft-1",
+    _enquiry_id, draft_id = record_enquiry_and_draft(
+        db_session, mailbox="alice@company.com", source_message_id="msg-1", client_id=None, status="drafted",
+        retrieved_holdings=[], retrieved_chunk_ids=[], draft_text="draft text", model_used="llama3.3:70b",
+        draft_message_id="draft-1",
     )
 
     update_draft_outcome(db_session, draft_id, outcome="edited_and_sent")
@@ -1082,14 +1083,19 @@ def get_existing_enquiry(session: Session, mailbox: str, source_message_id: str)
     return session.execute(stmt).scalar_one_or_none()
 
 
-def create_enquiry(
+def record_enquiry_and_draft(
     session: Session,
     *,
     mailbox: str,
     source_message_id: str,
     client_id: int | None,
     status: str,
-) -> int:
+    retrieved_holdings: list[dict],
+    retrieved_chunk_ids: list[int],
+    draft_text: str,
+    model_used: str,
+    draft_message_id: str,
+) -> tuple[int, int]:
     enquiry = Enquiry(
         mailbox=mailbox,
         source_message_id=source_message_id,
@@ -1099,22 +1105,9 @@ def create_enquiry(
     )
     session.add(enquiry)
     session.flush()
-    session.commit()
-    return enquiry.id
 
-
-def record_draft(
-    session: Session,
-    *,
-    enquiry_id: int,
-    retrieved_holdings: list[dict],
-    retrieved_chunk_ids: list[int],
-    draft_text: str,
-    model_used: str,
-    draft_message_id: str,
-) -> int:
     draft = EnquiryDraft(
-        enquiry_id=enquiry_id,
+        enquiry_id=enquiry.id,
         retrieved_holdings=retrieved_holdings,
         retrieved_chunk_ids=retrieved_chunk_ids,
         draft_text=draft_text,
@@ -1123,8 +1116,9 @@ def record_draft(
     )
     session.add(draft)
     session.flush()
+
     session.commit()
-    return draft.id
+    return enquiry.id, draft.id
 
 
 def get_pending_drafts(session: Session) -> list[EnquiryDraft]:
@@ -1160,7 +1154,7 @@ git commit -m "feat: add enquiry/draft audit persistence loader"
 - Test: `tests/agent/test_enquiry_orchestrator.py`
 
 **Interfaces:**
-- Consumes: `match_client_by_email` (Task 2); `fetch_latest_holdings`, `holdings_to_dicts`, `search_content`, `RetrievedChunk` (Task 3); `OllamaDrafter.draft_reply` (Task 4); `GraphDeltaClient.sync_mailbox_messages`, `.download_message`, `.create_draft_reply`, `DeltaItem` (Task 5, Phase 2); `get_existing_enquiry`, `create_enquiry`, `record_draft` (Task 6); `get_sync_state`, `update_sync_state` (Phase 2, `nextlvl.indexing.loader`); `GraphClient.send_mail` (Phase 1, reused for ops alerting only).
+- Consumes: `match_client_by_email` (Task 2); `fetch_latest_holdings`, `holdings_to_dicts`, `search_content`, `RetrievedChunk` (Task 3); `OllamaDrafter.draft_reply` (Task 4); `GraphDeltaClient.sync_mailbox_messages`, `.download_message`, `.create_draft_reply`, `DeltaItem` (Task 5, Phase 2); `get_existing_enquiry`, `record_enquiry_and_draft` (Task 6); `get_sync_state`, `update_sync_state` (Phase 2, `nextlvl.indexing.loader`); `GraphClient.send_mail` (Phase 1, reused for ops alerting only).
 - Produces: `TRIGGER_CATEGORY: str` (module constant), `sync_enquiries_for_mailbox(session, delta_client, embedder, drafter, alert_client, ops_alert_email, mailbox: str) -> None`, `run_full_enquiry_sync(session, delta_client, embedder, drafter, alert_client, ops_alert_email) -> None`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1343,15 +1337,17 @@ def test_sync_enquiries_advances_delta_token_after_batch(db_session):
     assert state.delta_token == "new-token-123"
 
 
-class _FlakyRecordDraftSession:
-    """Wraps a real session so the SECOND commit() call raises -- simulating
-    a failure that happens after create_enquiry's own commit has already
-    succeeded, but during record_draft's commit for the SAME item. Proves
-    _process_enquiry_item's session.rollback() (in its except block) discards
-    record_draft's pending, uncommitted insert rather than leaving it to be
-    silently flushed by a later item's commit in the same batch -- the exact
-    class of bug the content-indexing phase's final review found and fixed
-    reactively; here it's guarded against from the start.
+class _FlakyRecordSession:
+    """Wraps a real session so a chosen commit() call raises -- simulating a
+    failure during record_enquiry_and_draft's single commit for one item.
+    Proves _process_enquiry_item's session.rollback() (in its except block)
+    discards BOTH the pending Enquiry and pending EnquiryDraft inserts for
+    that item as a unit, rather than leaving either to be silently flushed by
+    a later item's commit in the same batch -- the exact class of bug the
+    content-indexing phase's final review found and fixed reactively; here
+    it's guarded against from the start, and record_enquiry_and_draft's
+    single-commit design (Task 6) means there's no partial-write state
+    between the two rows to begin with.
     """
 
     def __init__(self, real_session, fail_on_call: int):
@@ -1369,15 +1365,14 @@ class _FlakyRecordDraftSession:
         self._real.commit()
 
 
-def test_sync_enquiries_rolls_back_pending_draft_when_record_draft_commit_fails(db_session):
+def test_sync_enquiries_rolls_back_both_rows_when_record_enquiry_and_draft_commit_fails(db_session):
     db_session.add(Client(custodian_client_id="C1", display_name="Jane Doe", email="jane@client.com"))
     db_session.commit()
 
-    # create_enquiry's own commit is call #1; record_draft's own commit is
-    # call #2 -- fail exactly that one so the Enquiry row for msg-1 is
-    # already durably committed, but its EnquiryDraft insert is still
-    # pending when the failure hits.
-    flaky = _FlakyRecordDraftSession(db_session, fail_on_call=2)
+    # msg-1's record_enquiry_and_draft call makes the first commit() call in
+    # this batch -- fail exactly that one so both its Enquiry and EnquiryDraft
+    # inserts are flushed (pending) but never committed.
+    flaky = _FlakyRecordSession(db_session, fail_on_call=1)
     delta_client = _FakeDeltaClient(
         mailbox_items=[_flagged_item("msg-1", "jane@client.com"), _flagged_item("msg-2", "jane@client.com")],
         messages={"msg-1": ("Subject 1", "Body 1"), "msg-2": ("Subject 2", "Body 2")},
@@ -1389,11 +1384,14 @@ def test_sync_enquiries_rolls_back_pending_draft_when_record_draft_commit_fails(
         "ops@company.com", "alice@company.com",
     )
 
-    enquiry_1 = db_session.execute(select(Enquiry).where(Enquiry.source_message_id == "msg-1")).scalar_one()
-    assert enquiry_1.status == "drafted"  # create_enquiry's own commit already succeeded
+    # Neither row for msg-1 survives -- both were pending in the same
+    # transaction and both were discarded together by the rollback.
     assert db_session.execute(
-        select(EnquiryDraft).where(EnquiryDraft.enquiry_id == enquiry_1.id)
-    ).scalar_one_or_none() is None  # record_draft's pending insert was rolled back, not phantom-committed
+        select(Enquiry).where(Enquiry.source_message_id == "msg-1")
+    ).scalar_one_or_none() is None
+    assert db_session.execute(
+        select(EnquiryDraft).where(EnquiryDraft.draft_message_id == "draft-msg-1")
+    ).scalar_one_or_none() is None
 
     # msg-2 must still be processed correctly -- the rollback for msg-1's
     # failure must not affect or block a sibling item in the same batch.
@@ -1402,6 +1400,9 @@ def test_sync_enquiries_rolls_back_pending_draft_when_record_draft_commit_fails(
         select(EnquiryDraft).where(EnquiryDraft.enquiry_id == enquiry_2.id)
     ).scalar_one()
     assert draft_2.draft_message_id == "draft-msg-2"
+
+    assert len(alert_client.sent) == 1
+    assert "msg-1" in alert_client.sent[0]["subject"]
 
     assert len(alert_client.sent) == 1
     assert "msg-1" in alert_client.sent[0]["subject"]
@@ -1446,7 +1447,7 @@ import logging
 from sqlalchemy.orm import Session
 
 from nextlvl.agent.client_matcher import match_client_by_email
-from nextlvl.agent.loader import create_enquiry, get_existing_enquiry, record_draft
+from nextlvl.agent.loader import get_existing_enquiry, record_enquiry_and_draft
 from nextlvl.agent.retriever import fetch_latest_holdings, holdings_to_dicts, search_content
 from nextlvl.indexing.loader import get_sync_state, update_sync_state
 
@@ -1552,16 +1553,12 @@ def _process_enquiry_item(session, delta_client, embedder, drafter, alert_client
 
         draft_message_id = delta_client.create_draft_reply(mailbox, item.item_id, draft_text)
 
-        enquiry_id = create_enquiry(
+        record_enquiry_and_draft(
             session,
             mailbox=mailbox,
             source_message_id=item.item_id,
             client_id=client.client_id if client is not None else None,
             status="drafted" if client is not None else "no_client_match",
-        )
-        record_draft(
-            session,
-            enquiry_id=enquiry_id,
             retrieved_holdings=holdings_dicts,
             retrieved_chunk_ids=[c.chunk_id for c in chunks],
             draft_text=draft_text,
@@ -1640,7 +1637,7 @@ git commit -m "feat: add enquiry sync orchestrator with per-item and per-mailbox
 
 `tests/agent/test_outcome_checker.py`:
 ```python
-from nextlvl.agent.loader import create_enquiry, record_draft
+from nextlvl.agent.loader import record_enquiry_and_draft
 from nextlvl.agent.outcome_checker import check_pending_outcomes
 from nextlvl.db.models import EnquiryDraft
 
@@ -1657,15 +1654,12 @@ class _FakeDeltaClient:
         return self._sent_messages.get(conversation_id)
 
 
-def _seed_enquiry_and_draft(db_session, *, draft_text, draft_message_id):
-    enquiry_id = create_enquiry(
-        db_session, mailbox="alice@company.com", source_message_id="msg-1", client_id=None, status="drafted"
-    )
-    draft_id = record_draft(
-        db_session, enquiry_id=enquiry_id, retrieved_holdings=[], retrieved_chunk_ids=[],
+def _seed_enquiry_and_draft(db_session, *, draft_text, draft_message_id, source_message_id="msg-1"):
+    return record_enquiry_and_draft(
+        db_session, mailbox="alice@company.com", source_message_id=source_message_id, client_id=None,
+        status="drafted", retrieved_holdings=[], retrieved_chunk_ids=[],
         draft_text=draft_text, model_used="llama3.3:70b", draft_message_id=draft_message_id,
     )
-    return enquiry_id, draft_id
 
 
 def test_check_pending_outcomes_leaves_still_draft_messages_pending(db_session):
@@ -1730,13 +1724,8 @@ def test_check_pending_outcomes_marks_discarded_when_nothing_found(db_session):
 
 def test_check_pending_outcomes_isolates_failures_between_drafts(db_session):
     _e1, draft_id_1 = _seed_enquiry_and_draft(db_session, draft_text="Dear client A...", draft_message_id="draft-1")
-
-    enquiry_id_2 = create_enquiry(
-        db_session, mailbox="alice@company.com", source_message_id="msg-2", client_id=None, status="drafted"
-    )
-    draft_id_2 = record_draft(
-        db_session, enquiry_id=enquiry_id_2, retrieved_holdings=[], retrieved_chunk_ids=[],
-        draft_text="Dear client B...", model_used="llama3.3:70b", draft_message_id="draft-2",
+    _e2, draft_id_2 = _seed_enquiry_and_draft(
+        db_session, draft_text="Dear client B...", draft_message_id="draft-2", source_message_id="msg-2"
     )
 
     class _BrokenForFirstDraft(_FakeDeltaClient):
