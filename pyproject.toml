@@ -33,6 +33,7 @@ dev = [
 [project.scripts]
 nextlvl-ingest = "nextlvl.cli:main"
 nextlvl-index = "nextlvl.indexing_cli:main"
+nextlvl-agent = "nextlvl.agent_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

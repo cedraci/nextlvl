@@ -17,6 +17,7 @@ class Settings:
     custodian_mailbox: str
     ops_alert_email: str
     ollama_embedding_model: str
+    ollama_drafting_model: str
     alert_sender_mailbox: str
     ollama_base_url: str
 
@@ -30,6 +31,7 @@ class Settings:
             custodian_mailbox=_require_env("CUSTODIAN_MAILBOX"),
             ops_alert_email=_require_env("OPS_ALERT_EMAIL"),
             ollama_embedding_model=_require_env("OLLAMA_EMBEDDING_MODEL"),
+            ollama_drafting_model=_require_env("OLLAMA_DRAFTING_MODEL"),
             alert_sender_mailbox=_require_env("ALERT_SENDER_MAILBOX"),
             ollama_base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434"),
         )

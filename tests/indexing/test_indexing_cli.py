@@ -14,6 +14,7 @@ def fake_settings():
         custodian_mailbox="custodian@company.com",
         ops_alert_email="ops@company.com",
         ollama_embedding_model="mxbai-embed-large",
+        ollama_drafting_model="llama3.3:70b",
         alert_sender_mailbox="alerts@company.com",
         ollama_base_url="http://localhost:11434",
     )

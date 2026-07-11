@@ -11,6 +11,7 @@ REQUIRED_VARS = {
     "CUSTODIAN_MAILBOX": "custodian@company.com",
     "OPS_ALERT_EMAIL": "ops@company.com",
     "OLLAMA_EMBEDDING_MODEL": "mxbai-embed-large",
+    "OLLAMA_DRAFTING_MODEL": "llama3.3:70b",
     "ALERT_SENDER_MAILBOX": "alerts@company.com",
 }
 
@@ -27,6 +28,7 @@ def test_from_env_builds_settings(monkeypatch):
     assert settings.custodian_mailbox == REQUIRED_VARS["CUSTODIAN_MAILBOX"]
     assert settings.ops_alert_email == REQUIRED_VARS["OPS_ALERT_EMAIL"]
     assert settings.ollama_embedding_model == REQUIRED_VARS["OLLAMA_EMBEDDING_MODEL"]
+    assert settings.ollama_drafting_model == REQUIRED_VARS["OLLAMA_DRAFTING_MODEL"]
     assert settings.alert_sender_mailbox == REQUIRED_VARS["ALERT_SENDER_MAILBOX"]
     assert settings.ollama_base_url == "http://localhost:11434"
 
