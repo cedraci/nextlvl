@@ -14,7 +14,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import TSVECTOR
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from pgvector.sqlalchemy import Vector
@@ -138,3 +138,37 @@ class SyncState(Base):
     delta_token: Mapped[str | None] = mapped_column(String, nullable=True)
     last_run_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_status: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class Enquiry(Base):
+    __tablename__ = "enquiries"
+    __table_args__ = (
+        UniqueConstraint("mailbox", "source_message_id", name="uq_enquiries_mailbox_message_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    mailbox: Mapped[str] = mapped_column(String, nullable=False)
+    source_message_id: Mapped[str] = mapped_column(String, nullable=False)
+    client_id: Mapped[int | None] = mapped_column(ForeignKey("clients.client_id"), nullable=True)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    processed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class EnquiryDraft(Base):
+    __tablename__ = "enquiry_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    enquiry_id: Mapped[int] = mapped_column(ForeignKey("enquiries.id"), nullable=False)
+    retrieved_holdings: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    retrieved_chunk_ids: Mapped[list[int] | None] = mapped_column(ARRAY(Integer), nullable=True)
+    draft_text: Mapped[str] = mapped_column(String, nullable=False)
+    model_used: Mapped[str] = mapped_column(String, nullable=False)
+    draft_message_id: Mapped[str] = mapped_column(String, nullable=False)
+    outcome: Mapped[str] = mapped_column(String, nullable=False, server_default="pending")
+    outcome_checked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
